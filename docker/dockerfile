@@ -39,7 +39,7 @@ COPY --from=builder /opt/venv /opt/venv
 WORKDIR /usr/src/app/GRAPES2
 COPY . .
 
-# Mappability annotation tracks (~680MB for hg19+hg38 combined) are not
+# Mappability annotation tracks (~460MB for hg19+hg38 combined) are not
 # shipped in the image. Supply them at runtime via a volume mount, e.g.:
 #   docker run -v /path/to/mappability:/usr/src/app/GRAPES2/annotations/mappability ...
 # Populate that host directory once with: python3 install.py
