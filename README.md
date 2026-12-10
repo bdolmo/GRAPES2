@@ -274,7 +274,7 @@ python3 grapes2.py call --bam_dir run/ --bed panel.bed -o out/ -f hg19.fa -g hg1
 **CNVs and SV breakpoints in one VCF.** `--breakpoint` adds deletions,
 duplications, inversions, insertions and translocations from split reads, soft
 clips and discordant pairs. A breakpoint call and a CNV of the same event
-become one record, with exact breakpoints when the breakpoint call is clear.
+become one record, with the breakpoints of the breakpoint call when it passes.
 
 ```bash
 python3 grapes2.py call --bam_dir run/ --bed panel.bed -o out/ -f hg19.fa -g hg19 \
@@ -501,20 +501,22 @@ at least half of the other are **one event**, written as one VCF record:
 | identifier, genotype and junction read counts | copy number, log2 ratio and quality fields |
 
 The rest depends on whether the breakpoint call is **clear**: it passes every
-filter, and an assembled contig refined its breakpoints.
+filter.
 
-| | Clear breakpoint call | Other breakpoint call (low complexity, low quality, or pairs only) |
+| | Clear breakpoint call | Filtered breakpoint call (low complexity or low quality) |
 |---|---|---|
-| Coordinates | the breakpoints and their confidence intervals, flagged precise | those of the CNV, flagged imprecise |
+| Coordinates | the breakpoints and their confidence intervals: precise when an assembled contig refined them, imprecise from discordant pairs only | those of the CNV, flagged imprecise |
 | QUAL | sum of the two QUALs, capped at 999 | the higher of the two |
 | FILTER | the filters of the CNV call (BAF, recurrence), plus `LowQual` if the sum is below 10 | `PASS` if either call passes |
 | SNVs | measured again between the breakpoints | those of the CNV call |
 
 The sum holds for independent evidence: the event is wrong only if both calls
 are, 1 − P = (1 − P<sub>depth</sub>) × (1 − P<sub>breakpoint</sub>). A CNV of
-QUAL 4 confirmed by a breakpoint call of QUAL 12 is `PASS` with QUAL 16. A weak
-breakpoint call may come from the same artefact as the depth change (a paralog
-or a repeat), so it neither moves the CNV nor adds to its QUAL.
+QUAL 4 confirmed by a breakpoint call of QUAL 12 is `PASS` with QUAL 16. Even
+from discordant pairs only, the breakpoints are closer to the event than the
+ends of the CNV, which are the targets around it. A filtered breakpoint call may
+come from the same artefact as the depth change (a paralog or a repeat), so it
+neither moves the CNV nor adds to its QUAL.
 
 Not every event is seen both ways:
 

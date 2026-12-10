@@ -10,20 +10,22 @@ each record is in INFO ALGORITHMS (depth, breakpoint) and EVIDENCE (RD, SR,
 PE), as in GATK-SV, and the QUAL of each caller in INFO DEPTH_QUAL and
 BREAKPOINT_QUAL.
 
-A merged record takes the coordinates of the breakpoint call, flagged
-PRECISE, only when that call is clear: PASS and refined by an assembled
-contig (not IMPRECISE). Otherwise a filtered or imprecise breakpoint call
-would move a CNV to its own, less reliable, boundaries, so the record keeps
-the CNV coordinates (IMPRECISE, with their CIPOS and CIEND).
+A merged record takes the coordinates of the breakpoint call when that call
+is clear: it passes every filter. A call refined by an assembled contig is
+flagged PRECISE; one from discordant pairs only keeps IMPRECISE with its own
+CIPOS and CIEND, which are still closer to the event than the CNV call,
+whose ends are the targets around it. A filtered breakpoint call would move
+a CNV to less reliable boundaries, so the record keeps the CNV coordinates
+(IMPRECISE, with their CIPOS and CIEND).
 
-QUAL of a merged event. Read depth and junction reads are independent
-evidence, so with a clear breakpoint call the event is wrong only if both
-calls are: 1 - P = (1 - P_depth) * (1 - P_breakpoint), which in Phred is the
-sum of the two QUALs (capped at 999). LowQual is then decided again from that
-sum, and the other filters of the depth call stay. With an unclear breakpoint
-call the two may share an artefact (a paralog or a repeat moves depth and
-creates discordant pairs at once), so QUAL is the higher of the two and the
-event passes if either call passes.
+QUAL of a merged event. Read depth and junction or pair reads are
+independent evidence, so with a clear breakpoint call the event is wrong
+only if both calls are: 1 - P = (1 - P_depth) * (1 - P_breakpoint), which in
+Phred is the sum of the two QUALs (capped at 999). LowQual is then decided
+again from that sum, and the other filters of the depth call stay. With a
+filtered breakpoint call the two may share an artefact (a paralog or a
+repeat moves depth and creates discordant pairs at once), so QUAL is the
+higher of the two and the event passes if either call passes.
 
 With the breakpoint coordinates, the SNV evidence of the event (INFO MBAF,
 SNV, BAF_COMPAT_SNV and FILTER Incompatible_BAF) is measured again between
@@ -586,18 +588,17 @@ def depth_record_at_breakpoints(depth_record, breakpoint_record, snv_source):
 def has_clear_breakpoints(breakpoint_record):
     """
     True when a breakpoint call is clear enough to give the coordinates of a
-    merged event: it passes every filter and an assembled contig refined its
-    breakpoints (no IMPRECISE flag, as with discordant pairs only).
+    merged event: it passes every filter. An IMPRECISE call (discordant pairs
+    only) is clear too: on simulated events its breakpoints were within a few
+    hundred bases, and the CNV call's ends up to kilobases away.
 
     :param breakpoint_record: VCF fields of the breakpoint call.
     :type breakpoint_record: list[str]
 
-    :returns: True when the breakpoint call passes and is precise; otherwise false.
+    :returns: True when the breakpoint call passes; otherwise false.
     :rtype: bool
     """
     if breakpoint_record[6] != CLEAR_BREAKPOINT_FILTER:
-        return False
-    if has_flag(breakpoint_record, "IMPRECISE"):
         return False
     return True
 
@@ -653,10 +654,12 @@ def merged_info_items(depth_record, breakpoint_record, use_breakpoint_coordinate
         items.append((key, value))
         present_keys.add(key)
 
-    # A clear breakpoint call is never IMPRECISE: an assembled contig refined it
+    # The caller writes only IMPRECISE; a call without it was refined by an
+    # assembled contig, and the merged record says so with PRECISE
     if use_breakpoint_coordinates:
-        items.append(("PRECISE", None))
-        present_keys.add("PRECISE")
+        if not has_flag(breakpoint_record, "IMPRECISE"):
+            items.append(("PRECISE", None))
+            present_keys.add("PRECISE")
 
     for key, value in info_items(depth_record[7]):
         if use_breakpoint_coordinates:
@@ -723,8 +726,8 @@ def merge_records(depth_record, breakpoint_record):
     reference_allele = coordinate_record[3]
     alternate_allele = coordinate_record[4]
 
-    # Independent evidence adds up only with a clear breakpoint call; an
-    # unclear one may come from the same artefact as the depth change
+    # Independent evidence adds up only with a clear breakpoint call; a
+    # filtered one may come from the same artefact as the depth change
     if use_breakpoint_coordinates:
         quality = summed_quality(depth_record[5], breakpoint_record[5])
         filter_value = summed_filter(depth_record[6], quality)

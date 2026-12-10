@@ -182,10 +182,10 @@ class MergeCallsTests(unittest.TestCase):
         self.assertEqual(merged[6], "PASS")
         self.assertEqual(unmerged[6], "Incompatible_BAF;LowQual")
 
-    def test_unclear_breakpoint_calls_keep_the_cnv_coordinates(self):
+    def test_filtered_breakpoint_call_keeps_the_cnv_coordinates(self):
         """
-        Verify that a filtered or imprecise breakpoint call is merged with the
-        CNV it confirms, but does not move the CNV to its own coordinates.
+        Verify that a filtered breakpoint call is merged with the CNV it
+        confirms, but does not move the CNV to its own coordinates.
 
         :returns: None; failed expectations raise an assertion error.
         :rtype: None
@@ -194,49 +194,92 @@ class MergeCallsTests(unittest.TestCase):
         filtered_call = ("chr1\t1020\tGRAPES_SV1\tA\t<DEL>\t8\tLowQual\tSVTYPE=DEL;END=1970;SVLEN=-950;"
                          "SR=2;SC=1;PE=0;INDEL=0;MAPQ=60;CIPOS=0,0;CIEND=0,0;HOMLEN=2;HOMSEQ=AC"
                          "\tGT:GQ:DP:AD\t0/1:8:20:17,3")
-        # PASS, but from discordant pairs only: no assembled contig refined it
+        depth_record = ("chr1\t1000\t.\tA\t<DEL>\t4\tLowQual\tSVTYPE=DEL;SVLEN=-1000;END=2000;"
+                        "CIPOS=-300,0;CIEND=0,400;IMPRECISE;CN=1;LOG2RATIO=-0.9\tGT:CN\t0/1:1")
+
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("modules.merge_calls.snv_evidence") as lookup:
+                n_merged, output_vcf = self.merge(folder, snv_source={"bam": "S1.bam"},
+                                                  depth_records=[depth_record],
+                                                  breakpoint_records=[filtered_call])
+                records = read_records(output_vcf)
+        # With the CNV coordinates, the SNVs of the CNV call are already the right ones
+        lookup.assert_not_called()
+
+        self.assertEqual(n_merged, 1)
+        self.assertEqual(len(records), 1)
+        merged = records[0]
+        self.assertEqual(merged[1], "1000")
+        self.assertEqual(merged[2], "GRAPES_SV1")
+        self.assertEqual(merged[6], "LowQual")
+        # A filtered breakpoint call: the higher QUAL, PASS if either call passes
+        self.assertEqual(merged[5], "8")
+        info = merged[7].split(";")
+        self.assertIn("END=2000", info)
+        self.assertIn("SVLEN=-1000", info)
+        self.assertIn("CIPOS=-300,0", info)
+        self.assertIn("CIEND=0,400", info)
+        self.assertIn("IMPRECISE", info)
+        self.assertNotIn("PRECISE", info)
+        self.assertNotIn("HOMLEN=2", info)
+        self.assertNotIn("HOMSEQ=AC", info)
+        self.assertIn("ALGORITHMS=depth,breakpoint", info)
+        self.assertIn("DEPTH_QUAL=4", info)
+        self.assertIn("CN=1", info)
+        # Every key is written once
+        keys = []
+        for item in info:
+            keys.append(item.split("=")[0])
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_imprecise_pass_breakpoint_call_gives_its_coordinates(self):
+        """
+        Verify that a PASS breakpoint call from discordant pairs only gives the
+        coordinates of the merged event, flagged IMPRECISE with its own
+        confidence intervals, that the QUALs are summed and that the SNVs are
+        measured between its breakpoints.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         imprecise_call = ("chr1\t1020\tGRAPES_SV1\tA\t<DEL>\t40\tPASS\tSVTYPE=DEL;END=1970;SVLEN=-950;"
                           "SR=0;SC=0;PE=6;INDEL=0;MAPQ=60;CIPOS=-150,150;CIEND=-150,150;IMPRECISE"
                           "\tGT:GQ:DP:AD\t0/1:40:20:14,6")
         depth_record = ("chr1\t1000\t.\tA\t<DEL>\t4\tLowQual\tSVTYPE=DEL;SVLEN=-1000;END=2000;"
                         "CIPOS=-300,0;CIEND=0,400;IMPRECISE;CN=1;LOG2RATIO=-0.9\tGT:CN\t0/1:1")
 
-        cases = ((filtered_call, "LowQual", "8"), (imprecise_call, "PASS", "40"))
-        for breakpoint_record, expected_filter, expected_quality in cases:
-            with tempfile.TemporaryDirectory() as folder:
-                with patch("modules.merge_calls.snv_evidence") as lookup:
-                    n_merged, output_vcf = self.merge(folder, snv_source={"bam": "S1.bam"},
-                                                      depth_records=[depth_record],
-                                                      breakpoint_records=[breakpoint_record])
-                    records = read_records(output_vcf)
-            # With the CNV coordinates, the SNVs of the CNV call are already the right ones
-            lookup.assert_not_called()
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("modules.merge_calls.snv_evidence", return_value=([], 0.0, 1.0)) as lookup:
+                n_merged, output_vcf = self.merge(folder, snv_source={"bam": "S1.bam"},
+                                                  depth_records=[depth_record],
+                                                  breakpoint_records=[imprecise_call])
+                records = read_records(output_vcf)
+        lookup.assert_called_once_with({"bam": "S1.bam"}, "chr1", 1020, 1970, "DEL", 1)
 
-            self.assertEqual(n_merged, 1)
-            self.assertEqual(len(records), 1)
-            merged = records[0]
-            self.assertEqual(merged[1], "1000")
-            self.assertEqual(merged[2], "GRAPES_SV1")
-            self.assertEqual(merged[6], expected_filter)
-            # An unclear breakpoint call: the higher QUAL, PASS if either call passes
-            self.assertEqual(merged[5], expected_quality)
-            info = merged[7].split(";")
-            self.assertIn("END=2000", info)
-            self.assertIn("SVLEN=-1000", info)
-            self.assertIn("CIPOS=-300,0", info)
-            self.assertIn("CIEND=0,400", info)
-            self.assertIn("IMPRECISE", info)
-            self.assertNotIn("PRECISE", info)
-            self.assertNotIn("HOMLEN=2", info)
-            self.assertNotIn("HOMSEQ=AC", info)
-            self.assertIn("ALGORITHMS=depth,breakpoint", info)
-            self.assertIn("DEPTH_QUAL=4", info)
-            self.assertIn("CN=1", info)
-            # Every key is written once
-            keys = []
-            for item in info:
-                keys.append(item.split("=")[0])
-            self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(n_merged, 1)
+        self.assertEqual(len(records), 1)
+        merged = records[0]
+        self.assertEqual(merged[1], "1020")
+        self.assertEqual(merged[2], "GRAPES_SV1")
+        # 4 + 40: LowQual of the depth call is decided again from the sum
+        self.assertEqual(merged[5], "44")
+        self.assertEqual(merged[6], "PASS")
+        info = merged[7].split(";")
+        self.assertIn("END=1970", info)
+        self.assertIn("SVLEN=-950", info)
+        self.assertIn("CIPOS=-150,150", info)
+        self.assertIn("CIEND=-150,150", info)
+        self.assertIn("IMPRECISE", info)
+        self.assertNotIn("PRECISE", info)
+        self.assertNotIn("CIPOS=-300,0", info)
+        self.assertIn("EVIDENCE=RD,PE", info)
+        self.assertIn("DEPTH_QUAL=4", info)
+        self.assertIn("BREAKPOINT_QUAL=40", info)
+        # Every key is written once
+        keys = []
+        for item in info:
+            keys.append(item.split("=")[0])
+        self.assertEqual(len(keys), len(set(keys)))
 
     def test_clear_breakpoint_call_gives_precise_coordinates(self):
         """
