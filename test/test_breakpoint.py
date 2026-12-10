@@ -1,0 +1,1462 @@
+"""Synthetic end-to-end checks for breakpoint coordinates and evidence semantics.
+
+Build first: make -C bin/grapes_sv. Fixtures contain known junction sequences,
+not mocked remapping results. No human/reference datasets are required.
+"""
+
+import csv
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import tempfile
+import unittest
+
+import pysam
+
+from modules.breakpoint import call_structural_variants
+from modules.sample import Sample
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("GRAPES_SV_BINARY", ROOT / "bin/grapes_sv/grapes_sv2")).resolve()
+
+
+def rc(seq):
+    """
+    Build or evaluate the rc fixture for the regression case.
+
+    :param seq: Nucleotide sequence of the synthetic read or contig.
+    :type seq: str or sequence
+
+    :returns: Constructed or evaluate the rc fixture for the regression case.
+    :rtype: object
+    """
+    return seq.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+
+
+class BreakpointFixture:
+    def setUp(self):
+        """
+        Create isolated inputs and reference data for each test case.
+
+        :returns: None.
+        :rtype: None
+        """
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        rng = random.Random(925)
+        self.seqs = {chrom: "".join(rng.choices("ACGT", k=4000)) for chrom in ("chr1", "chr2")}
+        self.reference = self.root / "ref.fa"
+        self.write_reference()
+        self.bed = self.root / "targets.bed"
+        self.bed.write_text("chr1\t300\t1100\nchr1\t350\t600\n")
+        self.header = {"HD": {"SO": "coordinate"}, "SQ": [
+            {"SN": chrom, "LN": len(seq)} for chrom, seq in self.seqs.items()],
+            "RG": [{"ID": "lib1", "SM": "sample"}]}
+        self.bam = self.root / "sample.bam"
+        self.reads = []
+        self.run_number = 0
+
+    def write_reference(self):
+        """
+        Write the synthetic reference used by the regression case.
+
+        :returns: None.
+        :rtype: None
+        """
+        self.reference.write_text("".join(f">{chrom}\n{seq}\n" for chrom, seq in self.seqs.items()))
+        pysam.faidx(str(self.reference))
+
+    def read(self, name, start, cigar, seq, *, tid=0, flag=0, mapq=60, sa=None, mate=None):
+        """
+        Build or evaluate the read fixture for the regression case.
+
+        :param name: Identifier used for the sample, field or output.
+        :type name: str
+        :param start: Start coordinate of the genomic interval.
+        :type start: int
+        :param cigar: CIGAR string of the synthetic alignment.
+        :type cigar: object
+        :param seq: Nucleotide sequence of the synthetic read or contig.
+        :type seq: str or sequence
+        :param tid: Zero-based reference-contig index in the BAM header. Defaults to ``0``.
+        :type tid: int
+        :param flag: Alignment flag bits or feature flag used by the fixture. Defaults to ``0``.
+        :type flag: bool
+        :param mapq: Minimum or assigned read mapping quality, according to the operation.
+            Defaults to ``60``.
+        :type mapq: int
+        :param sa: Supplementary-alignment SA tag supplied to the synthetic read. Defaults to
+            ``None``.
+        :type sa: object or None
+        :param mate: Mate position, orientation and mapping-quality metadata. Defaults to
+            ``None``.
+        :type mate: object or None
+
+        :returns: Constructed or evaluate the read fixture for the regression case.
+        :rtype: object
+        """
+        b = pysam.AlignedSegment()
+        b.query_name = name
+        b.reference_id = tid
+        b.reference_start = start
+        b.flag = flag
+        b.mapping_quality = mapq
+        b.cigarstring = cigar
+        b.query_sequence = seq
+        b.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+        b.set_tag("RG", "lib1")
+        if sa is not None:
+            b.set_tag("SA", sa)
+        if mate is not None:
+            mtid, mstart, tlen = mate
+            b.next_reference_id = mtid
+            b.next_reference_start = mstart
+            b.template_length = tlen
+            b.set_tag("MC", "100M")
+            b.set_tag("MQ", 60)
+        self.reads.append(b)
+        return b
+
+    def write_bam(self):
+        """
+        Write the synthetic bam used by the regression case.
+
+        :returns: None.
+        :rtype: None
+        """
+        with pysam.AlignmentFile(str(self.bam), "wb", header=self.header) as handle:
+            for b in sorted(self.reads, key=lambda x: (x.reference_id, x.reference_start)):
+                handle.write(b)
+        pysam.index(str(self.bam))
+
+    def junction(self, kind="DEL", count=4):
+        """
+        Build or evaluate the junction fixture for the regression case.
+
+        :param kind: Structural-variant or evidence class generated by the fixture. Defaults to
+            ``'DEL'``.
+        :type kind: str
+        :param count: Number of components, observations or items selected by the operation.
+            Defaults to ``4``.
+        :type count: int
+
+        :returns: Constructed or evaluate the junction fixture for the regression case.
+        :rtype: object
+        :raises AssertionError: If an input or intermediate result violates the requirements
+            described above.
+        """
+        r = self.seqs["chr1"]
+        a, b = 500, 900
+        if kind == "DEL":
+            seq = r[a-60:a] + r[b:b+60]
+            start, cigar, sa = a-60, "60M60S", f"chr1,{b+1},+,60S60M,60,0;"
+        elif kind == "DUP":
+            seq = r[b-60:b] + r[a:a+60]
+            start, cigar, sa = b-60, "60M60S", f"chr1,{a+1},+,60S60M,60,0;"
+        elif kind == "INV":
+            seq = r[a-60:a] + rc(r[b-60:b])
+            start, cigar, sa = a-60, "60M60S", f"chr1,{b-59},-,60M60S,60,0;"
+        elif kind == "BND":
+            seq = r[a-60:a] + self.seqs["chr2"][b:b+60]
+            start, cigar, sa = a-60, "60M60S", f"chr2,{b+1},+,60S60M,60,0;"
+        else:
+            raise AssertionError(kind)
+        for i in range(count):
+            self.read(f"alt{i}", start, cigar, seq, sa=sa)
+        return seq
+
+    def reference_support(self, count=4):
+        """
+        Build or evaluate the reference support fixture for the regression case.
+
+        :param count: Number of components, observations or items selected by the operation.
+            Defaults to ``4``.
+        :type count: int
+
+        :returns: None.
+        :rtype: None
+        """
+        for cut in (500, 900):
+            for i in range(count):
+                self.read(f"ref{cut}_{i}", cut-50, "100M", self.seqs["chr1"][cut-50:cut+50])
+
+    def run_caller(self, *args, threads=1):
+        """
+        Build or evaluate the run caller fixture for the regression case.
+
+        :param threads: Maximum number of concurrent workers or external threads. Defaults to
+            ``1``.
+        :type threads: int
+        :param args: Additional positional arguments forwarded to the wrapped operation.
+        :type args: tuple
+
+        :returns: Constructed or evaluate the run caller fixture for the regression case.
+        :rtype: tuple[float, list]
+        """
+        self.run_number += 1
+        prefix = self.root / f"out{self.run_number}"
+        subprocess.run([str(BINARY), "--bam", str(self.bam), "--reference", str(self.reference),
+                        "--bed", str(self.bed), "--sample", "sample", "--output-prefix", str(prefix),
+                        "--threads", str(threads), *args], check=True, capture_output=True, text=True)
+        self.last_prefix = prefix
+        with pysam.VariantFile(str(prefix) + ".vcf") as vcf:
+            records = list(vcf)
+        return prefix, records
+
+    def candidate_rows(self, prefix):
+        """
+        The rows of candidates.tsv by candidate ID, with the details that are not in the VCF.
+
+        :param prefix: Output filename prefix, excluding the per-output suffix.
+        :type prefix: str or pathlib.Path
+
+        :returns: The rows of candidates.tsv by candidate ID, with the details that are not in
+            the VCF.
+        :rtype: dict
+        """
+        with open(str(prefix) + ".candidates.tsv") as handle:
+            return {row["candidate"]: row for row in csv.DictReader(handle, delimiter="\t")}
+
+    def candidate_of(self, prefix, record):
+        """
+        The candidates.tsv row of a VCF record: its ID without the a/b of a breakend pair.
+
+        :param prefix: Output filename prefix, excluding the per-output suffix.
+        :type prefix: str or pathlib.Path
+        :param record: Candidate or analysis record being inspected or updated.
+        :type record: dict
+
+        :returns: The candidates.tsv row of a VCF record: its ID without the a/b of a breakend
+            pair.
+        :rtype: object
+        """
+        return self.candidate_rows(prefix)[junction_id(record)]
+
+    def candidate_filters(self, prefix):
+        """
+        The filters of every candidate in candidates.tsv, including those kept out of the VCF.
+
+        :param prefix: Output filename prefix, excluding the per-output suffix.
+        :type prefix: str or pathlib.Path
+
+        :returns: The filters of every candidate in candidates.tsv, including those kept out of
+            the VCF.
+        :rtype: list
+        """
+        with open(str(prefix) + ".candidates.tsv") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        return [row["filters"].split(";") for row in rows]
+
+def junction_id(record):
+    """
+    The candidate of a VCF record: its ID without the a/b of a breakend pair.
+
+    :param record: Candidate or analysis record being inspected or updated.
+    :type record: dict
+
+    :returns: The candidate of a VCF record: its ID without the a/b of a breakend pair.
+    :rtype: object
+    """
+    if record.id[-1] in "ab" and record.id[-2].isdigit():
+        return record.id[:-1]
+    return record.id
+
+
+@unittest.skipUnless(BINARY.is_file(), "Build grapes_sv2 before running breakpoint tests")
+class BreakpointTest(BreakpointFixture, unittest.TestCase):
+    def test_split_deletion_coordinates_support_and_genotype(self):
+        """
+        Verify split deletion coordinates support and genotype.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction()
+        self.reference_support()
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual(len(passing), 1)
+        call = passing[0]
+        self.assertEqual((call.pos, call.stop, call.info["SVTYPE"], call.info["SVLEN"]), (500, 900, "DEL", -400))
+        self.assertEqual(call.info["SUPPORT"], 4)
+        self.assertEqual(call.info["SR"], 4)
+        self.assertEqual(self.candidate_of(prefix, call)["right_clips"], "4")
+        self.assertEqual(call.samples["sample"]["AD"], (4, 4))
+        self.assertEqual(call.samples["sample"]["GT"], (0, 1))
+        self.assertNotIn("IMPRECISE", call.info)
+        evidence = list(csv.DictReader(open(str(prefix) + ".evidence.tsv"), delimiter="\t"))
+        self.assertEqual(len(evidence), 8)
+        self.assertEqual({e["evidence"] for e in evidence}, {"SPLIT", "SOFTCLIP_RIGHT"})
+
+    def test_duplication_inversion_and_reciprocal_translocation(self):
+        """
+        Verify duplication inversion and reciprocal translocation.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        for kind in ("DUP", "INV", "BND"):
+            with self.subTest(kind=kind):
+                self.reads.clear()
+                self.junction(kind)
+                self.write_bam()
+                _, calls = self.run_caller()
+                passing = [c for c in calls if list(c.filter) == ["PASS"]]
+                # One line per junction, also for breakends (as in Delly)
+                self.assertEqual(len(passing), 1)
+                expected_type = "BND" if kind == "INV" else kind
+                self.assertTrue(all(c.info["SVTYPE"] == expected_type for c in passing))
+                if kind == "INV":
+                    self.assertFalse(any("CPX_TYPE" in c.info for c in passing))
+                if kind in ("BND", "INV"):
+                    record = passing[0]
+                    self.assertNotIn("MATEID", record.info)
+                    if kind == "BND":
+                        self.assertEqual(record.pos, 500)
+                        self.assertEqual((record.info["CHR2"], record.info["POS2"]), ("chr2", 901))
+                    else:
+                        # Equivalent inversion cuts can shift in opposite
+                        # directions within junction microhomology.
+                        self.assertEqual(record.info["CHR2"], "chr1")
+                        for position, ci, raw_pos in ((record.pos, record.info["CIPOS"], 500),
+                                                      (record.info["POS2"], record.info["CIEND"], 900)):
+                            self.assertLessEqual(position + ci[0], raw_pos)
+                            self.assertGreaterEqual(position + ci[1], raw_pos)
+
+    def test_cigar_insertion_preserves_inserted_sequence(self):
+        """
+        Verify cigar insertion preserves inserted sequence.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        inserted = "TGATCCGGTACCATGCGTACGATCGTAGGCTAACGTTAGCA"
+        seq = r[440:500] + inserted + r[500:560]
+        for i in range(4):
+            self.read(f"ins{i}", 440, f"60M{len(inserted)}I60M", seq)
+        self.write_bam()
+        _, calls = self.run_caller()
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual(len(passing), 1)
+        self.assertEqual(passing[0].info["SVTYPE"], "INS")
+        self.assertEqual(passing[0].info["SVINSSEQ"], inserted)
+        self.assertEqual(passing[0].info["INDEL"], 4)
+
+    def test_microhomology_is_measured_even_without_query_overlap(self):
+        """
+        Verify microhomology is measured even without query overlap.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        # Both references share ten bases immediately after the two cuts.
+        self.seqs["chr1"] = r[:500] + r[900:910] + r[510:]
+        self.write_reference()
+        self.junction()
+        self.write_bam()
+        _, calls = self.run_caller()
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual(len(passing), 1)
+        self.assertGreaterEqual(passing[0].info["HOMLEN"], 10)
+        self.assertEqual(len(passing[0].info["HOMSEQ"]), passing[0].info["HOMLEN"])
+
+    def test_softclip_only_candidates_resolve_locally_and_collapse(self):
+        """
+        Verify softclip only candidates resolve locally and collapse.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        seq = r[440:500] + r[700:760]
+        for i in range(3):
+            self.read(f"left{i}", 440, "60M60S", seq)
+            self.read(f"right{i}", 700, "60S60M", seq)
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual(len(passing), 1)
+        self.assertEqual(passing[0].info["SUPPORT"], 6)
+        self.assertEqual(passing[0].info["SR"], 0)
+        self.assertEqual(passing[0].info["SC"], 6)
+        row = self.candidate_of(prefix, passing[0])
+        self.assertEqual((row["left_clips"], row["right_clips"]), ("3", "3"))
+
+    def test_supplementary_records_do_not_use_a_read_twice(self):
+        # Each split read also has its hard-clipped supplementary record at the
+        # second cut. The primary record holds the whole read: the call must be
+        # the same as without the supplementary records, each read counted once
+        """
+        Verify supplementary records do not use a read twice.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        results = []
+        for with_supplementary in (False, True):
+            self.reads.clear()
+            r = self.seqs["chr1"]
+            self.junction(count=4)
+            if with_supplementary:
+                for i in range(4):
+                    self.read(f"alt{i}", 900, "60H60M", r[900:960], flag=2048,
+                              sa="chr1,441,+,60M60S,60,0;")
+            self.reference_support()
+            self.write_bam()
+            _, calls = self.run_caller()
+            results.append([(c.pos, c.info["SVTYPE"], list(c.filter), c.info["SUPPORT"],
+                             c.info["SR"]) for c in calls])
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([(c[1], c[2], c[3]) for c in results[1]], [("DEL", ["PASS"], 4)])
+
+    def test_two_clips_on_each_side_do_not_form_a_candidate(self):
+        # A cluster of unlinked clips needs --min-support clips too
+        """
+        Verify two clips on each side do not form a candidate.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        seq = r[440:500] + r[700:760]
+        for i in range(2):
+            self.read(f"left{i}", 440, "60M60S", seq)
+            self.read(f"right{i}", 700, "60S60M", seq)
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertEqual(calls, [])
+
+    def test_clips_spread_over_the_window_do_not_form_a_candidate(self):
+        """
+        Verify that three clips form a candidate only when they are clipped at
+        one position (within 5 bases), as the split reads of a junction.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        clip = r[700:760]
+        offsets_by_case = {"one position": (0, 0, 0), "spread": (0, 8, 16)}
+        candidates_by_case = {}
+        for case, offsets in offsets_by_case.items():
+            self.reads.clear()
+            for i, offset in enumerate(offsets):
+                cut = 500 + offset
+                self.read(f"right{i}", cut - 60, "60M60S", r[cut - 60:cut] + clip)
+            self.write_bam()
+            prefix, calls = self.run_caller()
+            candidates_by_case[case] = len(self.candidate_rows(prefix))
+        self.assertEqual(candidates_by_case["one position"], 1)
+        self.assertEqual(candidates_by_case["spread"], 0)
+
+    def test_clips_with_low_quality_bases_do_not_form_a_candidate(self):
+        """
+        Verify that clips whose clipped bases have a mean quality below 20 do
+        not form a candidate, although they pass --min-base-quality (15).
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        seq = r[440:500] + r[700:760]
+        # Phred 40 ("I") in the aligned bases, 17 ("2") in the clipped ones
+        aligned_qualities = "I" * 60
+        clip_qualities = "2" * 60
+        left_quality_string = f"{aligned_qualities}{clip_qualities}"
+        right_quality_string = f"{clip_qualities}{aligned_qualities}"
+        for i in range(3):
+            left_read = self.read(f"left{i}", 440, "60M60S", seq)
+            right_read = self.read(f"right{i}", 700, "60S60M", seq)
+            left_read.query_qualities = pysam.qualitystring_to_array(left_quality_string)
+            right_read.query_qualities = pysam.qualitystring_to_array(right_quality_string)
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        self.assertEqual(calls, [])
+        self.assertEqual(self.candidate_rows(prefix), {})
+
+    def test_clips_near_a_pair_do_not_count_to_form_a_candidate(self):
+        # One discordant pair and a few clips nearby are not a cluster: only reads
+        # that link both cuts count
+        """
+        Verify clips near a pair do not count to form a candidate.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.read("pair0", 400, "100M", r[400:500], flag=81, mate=(0, 900, 600))
+        self.read("pair0", 900, "100M", r[900:1000], flag=161, mate=(0, 400, -600))
+        for i in range(4):
+            self.read(f"clip{i}", 440, "60M40S", r[440:500] + r[2000:2040])
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "300")
+        self.assertFalse([c for c in calls if c.info["SVTYPE"] == "DUP"])
+
+    def test_read_extension_assembles_short_individually_unusable_anchors(self):
+        """
+        Verify read extension assembles short individually unusable anchors.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        # Neither read has two 30-base anchors. Their 40-base overlap must
+        # extend a contig in both directions before remapping can resolve it.
+        seq = r[440:500] + r[900:960]
+        for i in range(3):
+            self.read(f"left{i}", 440, "60M20S", seq[:80])
+            self.read(f"right{i}", 900, "20S60M", seq[40:])
+        self.write_bam()
+        _, calls = self.run_caller()
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual(len(passing), 1)
+        self.assertEqual(passing[0].info["SUPPORT"], 6)
+        self.assertEqual(passing[0].info["SVTYPE"], "DEL")
+
+    def test_reverse_primary_and_hard_clipped_sa_coordinates(self):
+        """
+        Verify reverse primary and hard clipped sa coordinates.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        seq = rc(r[500:560]) + r[900:960]
+        for i in range(4):
+            # Reverse primary alignment covers the first 60 original query
+            # bases; the positive SA segment covers the last 60 (60H60M).
+            self.read(f"rev{i}", 500, "60S60M", rc(seq), flag=16,
+                      sa="chr1,901,+,60H60M,60,0;")
+        self.write_bam()
+        _, calls = self.run_caller()
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual(len(passing), 1)
+        self.assertEqual(passing[0].info["SVTYPE"], "BND")
+        self.assertEqual(passing[0].info["STRANDS"], "--")
+        self.assertEqual(passing[0].info["SR"], 4)
+
+    def test_pair_rules_cover_tandem_duplication_inversion_and_bnd(self):
+        """
+        Verify pair rules cover tandem duplication inversion and bnd.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for kind, flags, mtid in (("DUP", 81, 0), ("INV", 65, 0), ("BND", 97, 1)):
+            with self.subTest(kind=kind):
+                self.reads.clear()
+                for i in range(4):
+                    self.read(f"pair{i}", 400, "100M", r[400:500], flag=flags, mate=(mtid, 900, 0))
+                self.write_bam()
+                _, calls = self.run_caller("--max-fragment", "300")
+                self.assertEqual(calls[0].info["SVTYPE"], "BND" if kind == "INV" else kind)
+                self.assertIn("IMPRECISE", calls[0].info)
+                self.assertEqual(calls[0].info["PE"], 4)
+
+    def test_actual_low_quality_mate_overrides_an_optimistic_mq_tag(self):
+        """
+        Verify actual low quality mate overrides an optimistic mq tag.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(4):
+            self.read(f"pair{i}", 400, "100M", r[400:500], flag=81, mate=(0, 900, 600))
+            self.read(f"pair{i}", 900, "100M", r[900:1000], flag=161, mate=(0, 400, -600), mapq=0)
+        self.write_bam()
+        prefix, calls = self.run_caller("--max-fragment", "300")
+        # No pair counts, so nothing is left to report
+        self.assertEqual(calls, [])
+        self.assertTrue(all("LowSupport" in filters for filters in self.candidate_filters(prefix)))
+
+    def test_pairs_with_poor_mates_and_no_mq_tag_are_dropped(self):
+        # Without MQ tags the scan cannot see that the mates map poorly (as with
+        # mates in a repeat): the candidate forms, but it is not assembled
+        """
+        Verify pairs with poor mates and no mq tag are dropped.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(4):
+            self.read(f"pair{i}", 400, "100M", r[400:500], flag=81, mate=(0, 900, 600))
+            self.read(f"pair{i}", 900, "100M", r[900:1000], flag=161, mate=(0, 400, -600), mapq=0)
+        for read in self.reads:
+            read.set_tag("MQ", None)
+        self.write_bam()
+        prefix, calls = self.run_caller("--max-fragment", "300")
+        self.assertEqual(calls, [])
+        # Left out of every output, only counted
+        self.assertEqual(self.candidate_rows(prefix), {})
+        metrics = json.loads(Path(str(prefix) + ".metrics.json").read_text())
+        self.assertGreaterEqual(metrics["poor_mate_candidates"], 1)
+
+    def test_pairs_with_poor_mates_need_clips_at_one_position(self):
+        """
+        Verify that pairs with poor mates and clips spread over the window are
+        not assembled, while the same pairs with clips at one position (as at
+        a mobile element insertion) are.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        foreign = self.seqs["chr2"][2000:2030]
+        clip_starts_by_case = {"one position": (400, 400, 400), "spread": (400, 410, 420)}
+        candidates_by_case = {}
+        for case, clip_starts in clip_starts_by_case.items():
+            self.reads.clear()
+            for i in range(4):
+                self.read(f"pair{i}", 400, "100M", r[400:500], flag=81, mate=(0, 900, 600))
+                self.read(f"pair{i}", 900, "100M", r[900:1000], flag=161, mate=(0, 400, -600),
+                          mapq=0)
+            for i, start in enumerate(clip_starts):
+                self.read(f"clip{i}", start, "30S70M", f"{foreign}{r[start:start + 70]}")
+            for read in self.reads:
+                read.set_tag("MQ", None)
+            self.write_bam()
+            prefix, calls = self.run_caller("--max-fragment", "300")
+            candidates_by_case[case] = len(self.candidate_rows(prefix))
+        self.assertGreaterEqual(candidates_by_case["one position"], 1)
+        self.assertEqual(candidates_by_case["spread"], 0)
+
+    def test_pair_only_call_stays_imprecise_and_counts_fragments_once(self):
+        """
+        Verify pair only call stays imprecise and counts fragments once.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(4):
+            self.read(f"pair{i}", 400, "100M", r[400:500], flag=81, mate=(0, 900, 600))
+            self.read(f"pair{i}", 900, "100M", r[900:1000], flag=161, mate=(0, 400, -600))
+        for cut in (400, 1000):
+            for i in range(4):
+                self.read(f"ref{cut}_{i}", cut-50, "100M", r[cut-50:cut+50])
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "300")
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertIn("IMPRECISE", call.info)
+        self.assertEqual(call.info["PE"], 4)
+        self.assertEqual(call.info["SUPPORT"], 4)
+        self.assertEqual(call.samples["sample"]["GT"], (0, 1))
+        self.assertEqual(call.info["CIPOS"], (-300, 300))
+
+    def test_pairs_alone_are_not_evidence_of_a_deletion(self):
+        """
+        Verify pairs alone are not evidence of a deletion.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(10):
+            self.read(f"pair{i}", 400, "100M", r[400:500], flag=97, mate=(0, 900, 600))
+            self.read(f"pair{i}", 900, "100M", r[900:1000], flag=145, mate=(0, 400, -600))
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "400")
+        self.assertEqual(calls, [])
+
+    def test_pairs_do_not_count_in_the_support_of_a_deletion(self):
+        """
+        Verify pairs do not count in the support of a deletion.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(4):
+            self.read(f"pair{i}", 400, "100M", r[400:500], flag=97, mate=(0, 900, 600))
+            self.read(f"pair{i}", 900, "100M", r[900:1000], flag=145, mate=(0, 400, -600))
+        # Two split reads are not enough, with any number of pairs: the
+        # candidate is not even formed
+        self.junction(count=2)
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "400")
+        self.assertEqual(calls, [])
+
+        self.reads.clear()
+        self.junction(count=3)
+        self.reference_support()
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "400")
+        self.assertEqual([list(c.filter) for c in calls], [["PASS"]])
+
+    def test_very_long_pairs_are_evidence_of_a_deletion(self):
+        """
+        Verify very long pairs are evidence of a deletion.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        # The limit is 300, so a pair counts from 600
+        for length, expected in ((599, 0), (600, 1)):
+            with self.subTest(length=length):
+                self.reads.clear()
+                mate = 400 + length - 100
+                for i in range(4):
+                    self.read(f"pair{i}", 400, "100M", r[400:500], flag=97, mate=(0, mate, length))
+                    self.read(f"pair{i}", mate, "100M", r[mate:mate+100], flag=145,
+                              mate=(0, 400, -length))
+                self.write_bam()
+                _, calls = self.run_caller("--max-fragment", "300")
+                self.assertEqual(len(calls), expected)
+                for call in calls:
+                    self.assertEqual((call.info["SVTYPE"], call.info["SUPPORT"]), ("DEL", 4))
+                    self.assertEqual(list(call.filter), ["PASS"])
+
+    def test_minimum_size_is_the_same_for_every_type(self):
+        """
+        Verify minimum size is the same for every type.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for size, expected in ((14, 0), (15, 1), (30, 1)):
+            variants = {
+                "DEL": (f"60M{size}D60M", r[440:500] + r[500+size:560+size]),
+                "DUP": (f"60M{size}I{60+size}M", r[440:500+size] + r[500:560+size]),
+            }
+            for svtype, (cigar, seq) in variants.items():
+                with self.subTest(svtype=svtype, size=size):
+                    self.reads.clear()
+                    for i in range(4):
+                        self.read(f"small{i}", 440, cigar, seq)
+                    self.write_bam()
+                    _, calls = self.run_caller()
+                    passing = [c for c in calls if list(c.filter) == ["PASS"]]
+                    self.assertEqual([c.info["SVTYPE"] for c in passing], [svtype] * expected)
+
+    def test_genotype_ignores_a_cut_without_coverage(self):
+        # In targeted sequencing a cut outside the targets has no reference reads
+        """
+        Verify genotype ignores a breakpoint without coverage.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        # With few fragments of the variant too, as only one side is captured
+        for alt, ref in ((10, 10), (10, 80)):
+            with self.subTest(alt=alt, ref=ref):
+                self.reads.clear()
+                self.junction(count=alt)
+                for i in range(ref):
+                    self.read(f"ref{i}", 450, "100M", r[450:550])
+                self.write_bam()
+                _, calls = self.run_caller()
+                passing = [c for c in calls if list(c.filter) == ["PASS"]]
+                self.assertEqual([c.samples["sample"]["GT"] for c in passing], [(0, 1)])
+                self.assertEqual(passing[0].samples["sample"]["AD"], (ref, alt))
+
+    def test_homozygous_deletion_stays_homozygous(self):
+        """
+        Verify homozygous deletion stays homozygous.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.junction(count=10)
+        for i in range(10):
+            # Reads near both cuts that do not reach them
+            self.read(f"left{i}", 380, "100M", r[380:480])
+            self.read(f"right{i}", 920, "100M", r[920:1020])
+        self.write_bam()
+        _, calls = self.run_caller()
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual([c.samples["sample"]["GT"] for c in passing], [(1, 1)])
+
+    def test_soft_clip_positions_follow_the_cigar(self):
+        """
+        Verify soft clip positions follow the cigar.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        tail = self.seqs["chr2"][100:130]
+        # (cigar, alignment start, side, expected cut)
+        cases = (
+            ("30S60M", 500, "-", 500),
+            ("5H30S60M", 500, "-", 500),
+            ("30S4D60M", 500, "-", 504),
+            ("30S5M3D60M", 500, "-", 508),
+            ("30S5M3I60M", 500, "-", 505),
+            ("30S5=1X4=3D60M", 500, "-", 500),
+            ("30S12M3D60M", 500, "-", 500),
+            ("60M30S", 440, "+", 500),
+            ("60M4D30S", 440, "+", 500),
+            ("60M3D5M30S", 440, "+", 500),
+            ("60M3I5M30S", 440, "+", 500),
+            ("60M3D12M30S", 440, "+", 515),
+            ("60M30S5H", 440, "+", 500),
+        )
+        for cigar, start, side, expected in cases:
+            with self.subTest(cigar=cigar):
+                self.reads.clear()
+                position, parts = start, []
+                for length, code in re.findall(r"(\d+)([MIDNSHP=X])", cigar):
+                    length = int(length)
+                    if code == "S":
+                        parts.append(tail[:length])
+                    elif code == "I":
+                        parts.append("ACG"[:length])
+                    elif code in "M=X":
+                        parts.append(r[position:position+length])
+                    if code in "M=XDN":
+                        position += length
+                for i in range(3):
+                    self.read(f"clip{i}", start, cigar, "".join(parts))
+                self.write_bam()
+                prefix, _ = self.run_caller()
+                evidence = list(csv.DictReader(open(str(prefix) + ".evidence.tsv"), delimiter="\t"))
+                clips = {(e["side1"], int(e["cut1"])) for e in evidence
+                         if e["evidence"].startswith("SOFTCLIP")}
+                self.assertEqual(clips, {(side, expected)})
+
+    def test_microhomology_counts_once_in_both_strands(self):
+        # Seven bases are the same at both cuts, so both alignments include them
+        """
+        Verify microhomology counts once in both strands.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = list(self.seqs["chr1"])
+        r[900:907] = r[500:507]
+        self.seqs["chr1"] = r = "".join(r)
+        self.write_reference()
+        seq = r[440:507] + r[907:967]
+        for i in range(4):
+            self.read(f"fwd{i}", 440, "67M60S", seq, sa="chr1,901,+,60S67M,60,0;")
+            self.read(f"rev{i}", 440, "67M60S", seq, flag=16, sa="chr1,901,-,60S67M,60,0;")
+        self.write_bam()
+        prefix, _ = self.run_caller()
+        evidence = list(csv.DictReader(open(str(prefix) + ".evidence.tsv"), delimiter="\t"))
+        splits = {(int(e["cut1"]), int(e["cut2"])) for e in evidence if e["evidence"] == "SPLIT"}
+        self.assertEqual(splits, {(500, 900)})
+
+    def test_reads_in_a_repeat_support_one_place_only(self):
+        # The second cut is in a sequence that is also in chr2
+        """
+        Verify reads in a repeat support one place only.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.seqs["chr2"] = self.seqs["chr2"][:900] + r[2000:2500] + self.seqs["chr2"][1400:]
+        self.write_reference()
+        q = self.seqs["chr2"]
+        for links in (3, 0):
+            with self.subTest(links=links):
+                self.reads.clear()
+                seq = r[440:500] + r[2000:2060]
+                for i in range(links):
+                    self.read(f"link{i}", 440, "60M60S", seq, sa="chr1,2001,+,60S60M,60,0;")
+                for i in range(6):
+                    self.read(f"clip{i}", 440, "60M60S", seq)
+                    self.read(f"ref{i}", 450, "100M", r[450:550])
+                # One pair shows each place, and the clips fit both
+                for name, tid, mate in (("one", 0, r[2060:2160]), ("two", 1, q[960:1060])):
+                    start = 2060 if tid == 0 else 960
+                    self.read(name, 390, "100M", r[390:490], flag=97, mate=(tid, start, 1770 if tid == 0 else 0))
+                    self.read(name, start, "100M", mate, tid=tid, flag=145,
+                              mate=(0, 390, -1770 if tid == 0 else 0))
+                self.write_bam()
+                _, calls = self.run_caller("--max-fragment", "400")
+                passing = [c for c in calls if list(c.filter) == ["PASS"]]
+                # The clips are not used again for the chr2 place: one pair alone
+                # does not make it a candidate
+                self.assertFalse([c for c in calls if c.info["SVTYPE"] == "BND" and c.info.get("MATEID")])
+                if links:
+                    self.assertEqual([c.info["SVTYPE"] for c in passing], ["DEL"])
+                    self.assertNotIn("AMBIGUOUS", passing[0].info)
+                else:
+                    # Without split reads, the clips fit both places and one pair
+                    # is not enough to choose: nothing passes
+                    self.assertEqual(passing, [])
+
+    def test_large_event_without_pairs_passes(self):
+        """
+        Verify large event without pairs passes.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        seq = r[440:500] + r[3500:3560]
+        for i in range(6):
+            self.read(f"alt{i}", 440, "60M60S", seq, sa="chr1,3501,+,60S60M,60,0;")
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "400")
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual([(c.info["SVTYPE"], c.info["PE"]) for c in passing], [("DEL", 0)])
+
+    def test_pairs_count_where_the_depth_is_very_high(self):
+        # The mates to the right of the first cut come after many reads to its left
+        """
+        Verify pairs count where the depth is very high.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(120):
+            self.read(f"deep{i}", 380 + i % 20, "100M", r[380+i%20:480+i%20])
+        for i in range(6):
+            self.read(f"alt{i}", 3440, "60M60S", r[3440:3500] + r[500:560],
+                      sa="chr1,501,+,60S60M,60,0;")
+            self.read(f"pair{i}", 510, "100M", r[510:610], flag=81, mate=(0, 3390, 2980))
+            self.read(f"pair{i}", 3390, "100M", r[3390:3490], flag=161, mate=(0, 510, -2980))
+        for read in self.reads:
+            read.set_tag("MQ", None)
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "400", "--max-reads", "10")
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual([(c.info["SVTYPE"], c.info["PE"]) for c in passing], [("DUP", 6)])
+
+    def test_pairs_must_fit_the_cuts_of_a_precise_junction(self):
+        # A duplication of 500-3500: the reverse read must start after 500, the
+        # forward one must end before 3500, and both together within one fragment
+        """
+        Verify pairs must fit the breakpoints of a precise junction.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(6):
+            self.read(f"alt{i}", 3440, "60M60S", r[3440:3500] + r[500:560],
+                      sa="chr1,501,+,60S60M,60,0;")
+        pairs = {"good": (510, 3390), "outside": (450, 3390), "far": (700, 3200)}
+        for kind, (reverse, forward) in pairs.items():
+            count = 6 if kind == "good" else 3
+            span = forward + 100 - reverse
+            for i in range(count):
+                name = f"{kind}{i}"
+                self.read(name, reverse, "100M", r[reverse:reverse+100], flag=81,
+                          mate=(0, forward, span))
+                self.read(name, forward, "100M", r[forward:forward+100], flag=161,
+                          mate=(0, reverse, -span))
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "300")
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual([(c.info["SVTYPE"], c.info["PE"]) for c in passing], [("DUP", 6)])
+
+    def test_reference_pairs_count_when_pairs_support_the_variant(self):
+        # A duplication of 500-3500 with 6 split reads and 6 pairs. At each cut, 12
+        # normal pairs span the cut without a read crossing it: they are reference
+        # fragments, the same kind of evidence as the pairs with the variant.
+        """
+        Verify reference pairs count when pairs support the variant.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.bed.write_text("chr1\t300\t3700\n")
+        r = self.seqs["chr1"]
+        for i in range(6):
+            self.read(f"alt{i}", 3440, "60M60S", r[3440:3500] + r[500:560],
+                      sa="chr1,501,+,60S60M,60,0;")
+            self.read(f"pair{i}", 510, "100M", r[510:610], flag=81, mate=(0, 3390, 2980))
+            self.read(f"pair{i}", 3390, "100M", r[3390:3490], flag=161, mate=(0, 510, -2980))
+        for cut in (500, 3500):
+            for i in range(12):
+                forward, reverse = cut - 180, cut + 80
+                self.read(f"span{cut}_{i}", forward, "100M", r[forward:forward+100], flag=99,
+                          mate=(0, reverse, 360))
+                self.read(f"span{cut}_{i}", reverse, "100M", r[reverse:reverse+100], flag=147,
+                          mate=(0, forward, -360))
+        self.write_bam()
+        _, calls = self.run_caller("--max-fragment", "600")
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual([c.info["SVTYPE"] for c in passing], ["DUP"])
+        self.assertEqual(passing[0].samples["sample"]["AD"], (12, 12))
+        self.assertEqual(passing[0].samples["sample"]["GT"], (0, 1))
+
+    def test_short_fragments_are_not_tandem_duplications(self):
+        """
+        Verify short fragments are not tandem duplications.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(6):
+            # The reverse mate starts 5 bases before the forward one
+            self.read(f"short{i}", 500, "100M", r[500:600], flag=97, mate=(0, 495, 95))
+            self.read(f"short{i}", 495, "100M", r[495:595], flag=145, mate=(0, 500, -95))
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertEqual(calls, [])
+
+    def test_fragment_estimation_includes_reverse_first_mates_with_negative_tlen(self):
+        """
+        Verify fragment estimation includes reverse first mates with negative tlen.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(30):
+            self.read(f"normal{i}", 1000, "100M", r[1000:1100], flag=83, mate=(0, 800, -300))
+            self.read(f"normal{i}", 800, "100M", r[800:900], flag=163, mate=(0, 1000, 300))
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        self.assertFalse(calls)
+        metrics = json.loads(Path(str(prefix) + ".metrics.json").read_text())
+        self.assertEqual(metrics["fragment_median"], 300)
+        self.assertEqual(metrics["max_fragment"], 320)
+
+    def test_pair_only_missing_reference_support_has_missing_genotype(self):
+        """
+        Verify pair only missing reference support has missing genotype.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(4):
+            self.read(f"pair{i}", 400, "100M", r[400:500], flag=81, mate=(0, 900, 600))
+        self.write_bam()
+        prefix, calls = self.run_caller("--max-fragment", "300")
+        self.assertEqual(calls[0].samples["sample"]["GT"], (None, None))
+        # The existing final-VCF path derives genotypes from AF. A missing
+        # native genotype must remain missing through this compatibility path.
+        self.assertIn(";AF=.;", Path(str(prefix) + ".bed").read_text())
+
+    def test_duplicate_secondary_low_mapq_and_overlapping_targets(self):
+        """
+        Verify duplicate secondary low mapq and overlapping targets.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        seq = self.junction()
+        sa = "chr1,901,+,60S60M,60,0;"
+        self.read("dup", 440, "60M60S", seq, sa=sa, flag=1024)
+        self.read("secondary", 440, "60M60S", seq, sa=sa, flag=256)
+        self.read("badmap", 440, "60M60S", seq, sa=sa, mapq=10)
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertEqual(calls[0].info["SUPPORT"], 4)
+        self.assertEqual(calls[0].info["SR"], 4)
+
+    def test_junctions_sharing_one_cut_keep_their_own_partner_and_clip_support(self):
+        """
+        Verify junctions sharing one breakpoint keep their own partner and clip support.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for partner in (900, 1200):
+            for i in range(4):
+                self.read(f"alt{partner}_{i}", 440, "60M60S", r[440:500] + r[partner:partner+60],
+                          sa=f"chr1,{partner+1},+,60S60M,60,0;")
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        passing = []
+        for c in calls:
+            if list(c.filter) == ["PASS"]:
+                passing.append(c)
+        self.assertEqual(len(passing), 2)
+        self.assertEqual({c.stop for c in passing}, {900, 1200})
+        for c in passing:
+            # The split reads are also clipped: in the VCF they count once, as SR
+            self.assertEqual(c.info["SUPPORT"], 4)
+            self.assertEqual(c.info["SR"], 4)
+            self.assertEqual(c.info["SC"], 0)
+            # Each junction keeps its own clips (candidates.tsv)
+            row = self.candidate_of(prefix, c)
+            clips = int(row["left_clips"]) + int(row["right_clips"])
+            self.assertEqual(clips, 4)
+
+    def test_both_assemblers_find_the_same_junction(self):
+        """
+        Verify both assemblers find the same junction.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(5):
+            # Reads that start at different positions of the junction
+            start = 440 + 4 * i
+            self.read(f"alt{i}", start, f"{500-start}M{i*4+60}S", r[start:500] + r[900:960+i*4],
+                      sa=f"chr1,901,+,{500-start}S{i*4+60}M,60,0;")
+        self.write_bam()
+        found = []
+        for assembler in ("fermi", "overlap"):
+            prefix, calls = self.run_caller("--assembler", assembler)
+            metrics = json.loads(Path(str(prefix) + ".metrics.json").read_text())
+            self.assertEqual(metrics["assembler"], assembler)
+            found.append([(c.pos, c.stop, c.info["SVTYPE"], c.info["SUPPORT"])
+                          for c in calls if list(c.filter) == ["PASS"]])
+        self.assertEqual(found[0], [(500, 900, "DEL", 5)])
+        self.assertEqual(found[0], found[1])
+
+    def test_fermi_handles_candidates_without_usable_reads(self):
+        # All the reads have an N, so none of them can be assembled
+        """
+        Verify fermi handles candidates without usable reads.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        seq = self.junction()
+        self.reads.clear()
+        for i in range(4):
+            self.read(f"alt{i}", 440, "60M60S", seq[:10] + "N" + seq[11:],
+                      sa="chr1,901,+,60S60M,60,0;")
+        self.write_bam()
+        prefix, calls = self.run_caller("--assembler", "fermi")
+        # Without a contig there is nothing to report: candidates.tsv only
+        self.assertEqual(calls, [])
+        self.assertIn("AssemblyFailed", self.candidate_filters(prefix)[0])
+
+    def test_deletion_without_reference_reads_passes(self):
+        """
+        Verify deletion without reference reads passes.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction(count=3)
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertEqual([list(c.filter) for c in calls], [["PASS"]])
+        self.assertEqual(calls[0].samples["sample"]["AD"], (0, 3))
+
+    def test_read_aligned_through_a_deletion_counts_for_the_variant(self):
+        # The aligner wrote 100M with mismatches, but the read has the deletion:
+        # it counts for the genotype (AD), not as support
+        """
+        Verify read aligned through a deletion counts for the variant.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.junction(count=4)
+        self.reference_support(count=4)
+        for i in range(2):
+            self.read(f"through{i}", 450, "100M", r[450:500] + r[900:950])
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].info["SUPPORT"], 4)
+        self.assertEqual(calls[0].samples["sample"]["AD"], (4, 6))
+
+    def test_support_categories_add_up_to_support(self):
+        """
+        Verify SR + SC + PE + INDEL equals SUPPORT in every record.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.junction(count=4)
+        self.reference_support(count=4)
+        for i in range(2):
+            self.read(f"through{i}", 450, "100M", r[450:500] + r[900:950])
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertGreater(len(calls), 0)
+        for call in calls:
+            categories = call.info["SR"] + call.info["SC"] + call.info["PE"] + call.info["INDEL"]
+            self.assertEqual(categories, call.info["SUPPORT"])
+
+    def test_realigned_reads_alone_do_not_reach_the_minimum_support(self):
+        """
+        Verify a junction with fewer aligner reads than --min-support is LowSupport,
+        even when realigned reads would bring it above.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.junction(count=2)
+        self.reference_support(count=4)
+        for i in range(4):
+            self.read(f"through{i}", 450, "100M", r[450:500] + r[900:950])
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        passing = []
+        for call in calls:
+            if list(call.filter) == ["PASS"]:
+                passing.append(call)
+        self.assertEqual(passing, [])
+
+    def test_split_read_that_does_not_fit_the_junction_does_not_count(self):
+        # Its SA is near the cuts, but the clipped bases are not the other side
+        """
+        Verify split read that does not fit the junction does not count.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.junction(count=4)
+        noise = "".join(random.Random(5).choices("ACGT", k=60))
+        self.read("noise", 440, "60M60S", r[440:500] + noise, sa="chr1,901,+,60S60M,60,0;")
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].info["SUPPORT"], 4)
+
+    def test_reference_read_with_many_errors_does_not_count(self):
+        """
+        Verify reference read with many errors does not count.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.junction(count=4)
+        self.reference_support(count=4)
+        for cut in (500, 900):
+            bases = list(r[cut-50:cut+50])
+            for offset in range(0, 100, 10):   # 10 mismatches in 100 bases
+                bases[offset] = "A" if bases[offset] != "A" else "C"
+            self.read(f"noisy{cut}", cut-50, "100M", "".join(bases))
+        self.write_bam()
+        _, calls = self.run_caller()
+        self.assertEqual(calls[0].samples["sample"]["AD"], (4, 4))
+
+    def test_low_fraction_variant_needs_min_vaf(self):
+        """
+        Verify low fraction variant needs min vaf.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction(count=5)
+        self.reference_support(count=95)
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        # A reference genotype is kept out of the VCF
+        self.assertEqual(calls, [])
+        self.assertEqual(self.candidate_filters(prefix), [["HomRef"]])
+
+        _, calls = self.run_caller("--min-vaf", "0.03")
+        self.assertEqual([list(c.filter) for c in calls], [["PASS"]])
+        self.assertEqual(calls[0].samples["sample"]["GT"], (0, 1))
+        self.assertAlmostEqual(calls[0].samples["sample"]["AF"], 0.05, places=3)
+
+        prefix, calls = self.run_caller("--min-vaf", "0.1")
+        self.assertEqual(calls, [])
+        self.assertEqual(self.candidate_filters(prefix), [["HomRef"]])
+
+    def test_blacklist_and_nonoverlapping_targets(self):
+        """
+        Verify blacklist and nonoverlapping targets.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction()
+        self.write_bam()
+        blacklist = self.root / "exclude.bed"
+        blacklist.write_text("chr1\t490\t510\n")
+        _, calls = self.run_caller("--blacklist", str(blacklist))
+        self.assertFalse(calls)
+        self.bed.write_text("chr2\t2000\t2100\n")
+        _, calls = self.run_caller()
+        self.assertFalse(calls)
+
+    def test_mask_flags_calls_without_filtering_them(self):
+        # The deletion 500-900 has its second cut inside the mask, a gzipped BED
+        """
+        Verify mask flags calls without filtering them.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction()
+        self.reference_support()
+        self.write_bam()
+        mask = self.root / "mask.bed.gz"
+        pysam.tabix_compress(self.write_text("mask.bed", "chr1\t880\t920\nchr2\t10\t20\n"), str(mask))
+        _, calls = self.run_caller("--mask", str(mask))
+        passing = [c for c in calls if list(c.filter) == ["PASS"]]
+        self.assertEqual([(c.pos, c.stop) for c in passing], [(500, 900)])
+        self.assertIn("MASKED", passing[0].info)
+        # Outside the mask, there is no flag
+        outside = self.root / "outside.bed"
+        outside.write_text("chr1\t2000\t2100\n")
+        _, calls = self.run_caller("--mask", str(outside))
+        self.assertEqual([list(c.filter) for c in calls], [["PASS"]])
+        self.assertNotIn("MASKED", calls[0].info)
+
+    def write_text(self, name, text):
+        """
+        Build or evaluate the write text fixture for the regression case.
+
+        :param name: Identifier used for the sample, field or output.
+        :type name: str
+        :param text: Text included in the returned label or report.
+        :type text: str
+
+        :returns: Constructed or evaluate the write text fixture for the regression case.
+        :rtype: str
+        """
+        path = self.root / name
+        path.write_text(text)
+        return str(path)
+
+    def test_reference_like_clips_do_not_pass(self):
+        """
+        Verify reference like clips do not pass.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        for i in range(4):
+            self.read(f"clip{i}", 440, "60M60S", r[440:560])
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        # The clips rebuild the reference: candidates.tsv only
+        self.assertEqual(calls, [])
+        self.assertTrue(self.candidate_filters(prefix))
+        self.assertEqual(Path(str(prefix) + ".bed").read_text(), "")
+
+    def test_repeated_anchor_is_filtered_after_remapping(self):
+        """
+        Verify repeated anchor is filtered after remapping.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        r = self.seqs["chr1"]
+        self.seqs["chr1"] = r[:1100] + r[440:500] + r[1160:]
+        self.write_reference()
+        self.junction()
+        self.write_bam()
+        prefix, calls = self.run_caller()
+        # As in Manta, an anchor that aligns equally well elsewhere is filtered
+        # out: candidates.tsv only, not the VCF
+        self.assertEqual(calls, [])
+        filters_found = []
+        for filters in self.candidate_filters(prefix):
+            filters_found.extend(filters)
+        self.assertIn("AmbiguousAlignment", filters_found)
+
+    def test_multithreaded_outputs_are_deterministic(self):
+        """
+        Verify multithreaded outputs are deterministic.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction()
+        r = self.seqs["chr1"]
+        self.bed.write_text(self.bed.read_text() + "chr1\t2300\t3100\n")
+        for i in range(4):
+            self.read(f"second{i}", 2440, "60M60S", r[2440:2500] + r[3000:3060],
+                      sa="chr1,3001,+,60S60M,60,0;")
+        self.write_bam()
+        a, first = self.run_caller(threads=1)
+        b, second = self.run_caller(threads=3)
+        self.assertEqual(len(first), 2)
+        self.assertEqual(len(second), 2)
+        for suffix in (".vcf", ".bed", ".evidence.tsv", ".candidates.tsv", ".contigs.fa", ".metrics.json"):
+            self.assertEqual(Path(str(a) + suffix).read_bytes(), Path(str(b) + suffix).read_bytes())
+
+    def test_malformed_sa_is_reported_without_crashing(self):
+        """
+        Verify malformed sa is reported without crashing.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction()
+        self.read("badSA", 1200, "100M", self.seqs["chr1"][1200:1300], sa="chr1,0,+,oops,60,0;")
+        self.write_bam()
+        prefix, _ = self.run_caller()
+        metrics = json.loads(Path(str(prefix) + ".metrics.json").read_text())
+        self.assertEqual(metrics["malformed_sa_entries"], 1)
+
+    def test_wrapper_cache_and_failed_run_do_not_publish_partial_results(self):
+        """
+        Verify wrapper cache and failed run do not publish partial results.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction()
+        self.write_bam()
+        sample = Sample("sample")
+        config = {"threads": 2, "force": False}
+        args = (str(self.bam), str(self.bed), str(self.reference), str(self.root / "workflow"),
+                sample, config, {"grapes_sv": str(BINARY)}, {})
+        vcf = Path(call_structural_variants(*args))
+        original = vcf.read_bytes()
+        mtime = vcf.stat().st_mtime_ns
+        call_structural_variants(*args)
+        self.assertEqual(vcf.stat().st_mtime_ns, mtime)
+        # Corrupt an output to prove the manifest cannot hide a stale/partial bundle.
+        vcf.write_text("broken\n")
+        call_structural_variants(*args)
+        self.assertEqual(vcf.read_bytes(), original)
+        config["sv_min_support"] = 0
+        with self.assertRaises(RuntimeError):
+            call_structural_variants(*args)
+        self.assertEqual(vcf.read_bytes(), original)
+
+    def test_cram_uses_the_supplied_reference(self):
+        """
+        Verify cram uses the supplied reference.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.junction()
+        self.write_bam()
+        cram = self.root / "sample.cram"
+        with (
+            pysam.AlignmentFile(str(self.bam), "rb") as src,
+            pysam.AlignmentFile(str(cram), "wc", header=src.header, reference_filename=str(self.reference)) as dest,
+        ):
+            for b in src:
+                dest.write(b)
+        pysam.index(str(cram))
+        self.bam = cram
+        _, calls = self.run_caller()
+        self.assertEqual(calls[0].info["SUPPORT"], 4)
+
+    def test_missing_index_and_invalid_arguments_fail(self):
+        """
+        Verify missing index and invalid arguments fail.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        self.write_bam()
+        Path(str(self.bam) + ".bai").unlink()
+        result = subprocess.run([str(BINARY), "--bam", str(self.bam), "--reference", str(self.reference),
+                                 "--sample", "sample", "--output-prefix", str(self.root / "bad")], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        result = subprocess.run([str(BINARY), "--unknown", "1"], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,6 +5,9 @@
 #include <map>
 #include <sstream>
 #include <algorithm>
+#include <ctime>
+#include <memory>
+#include <tuple>
 
 // Boost library
 #include <boost/program_options.hpp>
@@ -12,14 +15,12 @@
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string.hpp>
 
-#include "SeqLib/RefGenome.h"
-#include "SeqLib/BamReader.h"
-#include "SeqLib/BamRecord.h"
+#include <htslib/faidx.h>
+#include <htslib/hts.h>
 
-// htslib
-#include "htslib/htslib/faidx.h"
-#include "htslib/htslib/kstring.h"
-#include "htslib/htslib/khash.h"
+#if HTS_VERSION < 101700
+#error "TargetDepth requires HTSlib 1.17 or newer"
+#endif
 
 #include "ExtractDepth.h"
 #include "sample_metrics_t.h"
@@ -27,18 +28,94 @@
 #include "bed_t.h"
 
 using namespace std;
-using namespace SeqLib;
 namespace po = boost::program_options;
 
 
+/**
+ * Extract the filename component of an alignment path.
+ *
+ * :param s: S supplied to this operation.
+ * :type s: const string&
+ *
+ * :returns: Extract the filename component of an alignment path.
+ * :rtype: string
+ */
 string getFileName(const string& s);
+/**
+ * Split text into fields using the requested separator.
+ *
+ * :param original: Original std::string const value compared, combined or updated by this
+ *     operation.
+ * :type original: std::string const&
+ * :param separator: Text inserted between consecutive output items.
+ * :type separator: char
+ *
+ * :returns: Split text into fields using the requested separator.
+ * :rtype: vector<string>
+ */
 vector<string> split( std::string const& original, char separator );
-void bed2Vector( std::string& bed, vector<bed_t>& RegionsVector, RefGenome& ref);
-float computeGC ( std::string chr, int start, int end, RefGenome& ref);
+/**
+ * Read target BED records into the caller-provided interval vector.
+ *
+ * :param bed: Path to the BED intervals used by this operation.
+ * :type bed: std::string&
+ * :param RegionsVector: Target intervals used for depth extraction.
+ * :type RegionsVector: vector<bed_t>&
+ *
+ * :returns: No return value; state changes or output are described above.
+ * :rtype: void
+ */
+void bed2Vector( std::string& bed, vector<bed_t>& RegionsVector);
+/**
+ * Format an integer as decimal text.
+ *
+ * :param a: A supplied to this operation.
+ * :type a: int&
+ *
+ * :returns: Format an integer as decimal text.
+ * :rtype: std::string
+ */
 std::string IntToString ( int& );
-//g++  -I htslib/ -lhts -I/home/bernat/C++/SeqLib/htslib/htslib -L/home/bernat/C++/SeqLib/htslib/ -lhts -I/home/bernat/C++/SeqLib -L/home/bernat/C++/SeqLib/bin -lseqlib -o class -std=c++11
+
+/**
+ * Print the HTSlib version linked into TargetDepth.
+ *
+ * :returns: No return value; state changes or output are described above.
+ * :rtype: void
+ */
+void printHTSLibVersion() {
+	std::cout << "HTSlib: " << hts_version() << "\n"
+	          << "libdeflate: " << ((hts_features() & HTS_FEATURE_LIBDEFLATE) ? "yes" : "no") << "\n";
+}
 
 // Declaring Constructor
+/**
+ * Initialize Extract Depth and retain the supplied inputs.
+ *
+ * :param _RegionsVector: Target intervals retained by the depth extractor.
+ * :type _RegionsVector: std::vector<bed_t>&
+ * :param _sampleNamePath: Path to the alignment file associated with the sample.
+ * :type _sampleNamePath: string&
+ * :param _sampleName: Sample identifier used in output table columns.
+ * :type _sampleName: string&
+ * :param _genome: Indexed reference FASTA used for CRAM decoding and reference access.
+ * :type _genome: string&
+ * :param _is_first: Whether this sample writes shared table or interval metadata.
+ * :type _is_first: bool
+ * :param _extractCounts: Enable per-target read-count extraction.
+ * :type _extractCounts: bool
+ * :param _extractCoverage: Enable per-base target coverage extraction.
+ * :type _extractCoverage: bool
+ * :param _mapSummaryCount: Per-target read-count summaries associated with the run.
+ * :type _mapSummaryCount: map<std::string, vector<sample_metrics_region_t>>&
+ * :param _mapSummaryCoverage: Per-target base-coverage summaries associated with the run.
+ * :type _mapSummaryCoverage: map<std::string, vector<sample_metrics_region_t>>&
+ * :param _outdir: Directory receiving the sample extraction outputs.
+ * :type _outdir: std::string
+ *
+ * :returns: No return value; state changes or output are described above.
+ * :rtype: None
+ */
 ExtractDepth::ExtractDepth(std::vector<bed_t>& _RegionsVector, string& _sampleNamePath, string& _sampleName, string& _genome,  bool _is_first, bool _extractCounts, bool _extractCoverage, map<std::string, vector<sample_metrics_region_t>>&  _mapSummaryCount, map<std::string, vector<sample_metrics_region_t>>& _mapSummaryCoverage, std::string _outdir ) {
 	RegionsVector = _RegionsVector;
 	sampleNamePath = _sampleNamePath;
@@ -47,11 +124,23 @@ ExtractDepth::ExtractDepth(std::vector<bed_t>& _RegionsVector, string& _sampleNa
 	is_first = _is_first;
  	extractCounts = _extractCounts;
 	extractCoverage = _extractCoverage;
+	extractAutosomalCoverage = false;
 	mapSummaryCount= _mapSummaryCount;
 	mapSummaryCoverage= _mapSummaryCoverage;
 	outdir = _outdir;
 }
 
+/**
+ * Parse command-line settings and execute this native analysis program.
+ *
+ * :param argc: Number of command-line arguments, including the executable name.
+ * :type argc: int
+ * :param argv: Command-line argument vector, including the executable name.
+ * :type argv: char* []
+ *
+ * :returns: Parse command-line settings and execute this native analysis program.
+ * :rtype: int
+ */
 int main (int argc, char* argv[]) {
 
 	string bam_file;
@@ -62,6 +151,7 @@ int main (int argc, char* argv[]) {
 
 	bool extractCoverage;
 	bool extractCounts;
+	bool extractAutosomalCoverage = false;
 
 	po::options_description description("\n Program: TargetDepth: A simple tool for extracting read depth from a list of BAM files \n Contact: bdelolmo@gencardio.com \n Usage");
 	description.add_options()
@@ -72,6 +162,8 @@ int main (int argc, char* argv[]) {
 	    ("outdir,o", po::value<std::string>(&outdir)->default_value("."), "Output directory")
 	    ("depth,d", "Extract per-base coverage")
 	    ("counts,c", "Extract toal read count per region")
+	    ("autosomal_coverage,a", "Sum the per-base coverage of the autosomal target bases, without writing per-base lines")
+	    ("version,V", "Display HTSlib version and libdeflate support")
 	    ("help,h", "Display help message\n");
 
 	po::variables_map vm;
@@ -87,11 +179,18 @@ int main (int argc, char* argv[]) {
 			std::cout << description;
 			return 0;
 		}
+		if(vm.count("version")){
+			printHTSLibVersion();
+			return 0;
+		}
 		if(vm.count("depth")){
 			extractCoverage = true;
 		}
 		else {
 			extractCoverage = false;
+		}
+		if(vm.count("autosomal_coverage")){
+			extractAutosomalCoverage = true;
 		}
 		if(vm.count("counts")){
 			extractCounts = true;
@@ -130,14 +229,10 @@ int main (int argc, char* argv[]) {
 		std::cout << description;
  		return 1;
 	}
-	RefGenome ref;
-	ref.LoadIndex(reference);
-
-	if (ref.LoadIndex(reference)) {
-	}
-	else {
+	std::unique_ptr<faidx_t, decltype(&fai_destroy)> ref(fai_load(reference.c_str()), fai_destroy);
+	if (!ref) {
 		cout << " ERROR: please provide a valid Genome file in FASTA format" << endl;
-		return 0;
+		return 1;
 	}
 
 	if (extractCoverage == false && extractCounts == false) {
@@ -153,6 +248,7 @@ int main (int argc, char* argv[]) {
 	}
 	std::cout << " INFO: Reference Genome: " << reference << endl;
 	std::cout << " INFO: BED region file: " << bed << endl;
+	printHTSLibVersion();
 
 	// Getting samples from file
 	vector<string> samplePaths;
@@ -175,7 +271,7 @@ int main (int argc, char* argv[]) {
 
 	// Reading BED file and saving info for further accessing
 	vector<bed_t> RegionsVector;
-	bed2Vector(bed, RegionsVector, ref);
+	bed2Vector(bed, RegionsVector);
 	map<std::string, std::vector<sample_metrics_region_t>> mapSummaryCount;
 
 	map<std::string, std::vector<sample_metrics_region_t>> mapSummaryCoverage;
@@ -197,8 +293,20 @@ int main (int argc, char* argv[]) {
 
 		string sampleName = getFileName(f);
 
+		/**
+		 * E1 for the current analysis inputs.
+		 *
+		 * :returns: E1 for the current analysis inputs.
+		 * :rtype: ExtractDepth
+		 */
 		ExtractDepth e1 (RegionsVector, f, sampleName, reference, is_first, extractCounts, extractCoverage, mapSummaryCount, mapSummaryCoverage, outdir);
-		e1.extract(mapSummaryCount, mapSummaryCoverage);
+		e1.setAutosomalCoverage(extractAutosomalCoverage);
+		try {
+			e1.extract(mapSummaryCount, mapSummaryCoverage);
+		} catch (const std::exception& error) {
+			std::cerr << "ERROR: " << error.what() << std::endl;
+			return 1;
+		}
 		is_first = false;
 		int total_reads  = e1.getTotalReads();
 		int total_readsX = e1.getTotalReadsX();
@@ -221,7 +329,18 @@ int main (int argc, char* argv[]) {
 }
 
 
-void bed2Vector( std::string& bed, vector<bed_t>& RegionsVector, RefGenome& ref) {
+/**
+ * Read target BED records into the caller-provided interval vector.
+ *
+ * :param bed: Path to the BED intervals used by this operation.
+ * :type bed: std::string&
+ * :param RegionsVector: Target intervals used for depth extraction.
+ * :type RegionsVector: vector<bed_t>&
+ *
+ * :returns: No return value; state changes or output are described above.
+ * :rtype: void
+ */
+void bed2Vector( std::string& bed, vector<bed_t>& RegionsVector) {
 	ifstream bedFile;
   	bedFile.open (bed);
     if (bedFile.is_open()) {
@@ -234,7 +353,6 @@ void bed2Vector( std::string& bed, vector<bed_t>& RegionsVector, RefGenome& ref)
 			float gc   = atof(tmp[4].c_str());
 			float map   = atof(tmp[5].c_str());
 
-			// float gc = computeGC(chr, start, end, ref);
 			bed_t region;
 			region.chr = chr;
 			region.start = start;
@@ -251,6 +369,18 @@ void bed2Vector( std::string& bed, vector<bed_t>& RegionsVector, RefGenome& ref)
 }
 
 
+/**
+ * Split text into fields using the requested separator.
+ *
+ * :param original: Original std::string const value compared, combined or updated by this
+ *     operation.
+ * :type original: std::string const&
+ * :param separator: Text inserted between consecutive output items.
+ * :type separator: char
+ *
+ * :returns: Split text into fields using the requested separator.
+ * :rtype: vector<string>
+ */
 vector<string> inline split( std::string const& original, char separator )
 {
     std::vector<std::string> results;
@@ -266,6 +396,15 @@ vector<string> inline split( std::string const& original, char separator )
     return results;
 }
 
+/**
+ * Extract the filename component of an alignment path.
+ *
+ * :param s: S supplied to this operation.
+ * :type s: const string&
+ *
+ * :returns: Extract the filename component of an alignment path.
+ * :rtype: string
+ */
 string getFileName(const string& s) {
 
    char sep = '/';
@@ -274,24 +413,19 @@ string getFileName(const string& s) {
       return(s.substr(i+1, s.length() - i));
    }
 
-   return("");
+   return(s);
 }
+/**
+ * Format an integer as decimal text.
+ *
+ * :param a: A supplied to this operation.
+ * :type a: int&
+ *
+ * :returns: Format an integer as decimal text.
+ * :rtype: string
+ */
 string IntToString (int& a){
 	ostringstream temp;
 	temp<<a;
 	return temp.str();
-}
-
-
-float computeGC ( std::string chr, int start, int end, RefGenome& reference ) {
-
-	std::string sequence = reference.QueryRegion(chr, start, end);
-	int count = 0;
-	for (auto& ntd : sequence) {
-		if (ntd == 'C' || ntd == 'c' || ntd == 'G' || ntd == 'g' ) {
-			count++;
-		}
-	}
-	float gc_content = (count/ (float) sequence.length()) * (float) 100;
-	return gc_content;
 }

@@ -20,10 +20,33 @@ from modules.utils import (
 
 class SampleStub(SimpleNamespace):
     def add(self, key, value):
+        """
+        Attach a named analysis attribute to the sample fixture.
+
+        :param key: Field or column name to retrieve or update.
+        :type key: str
+        :param value: Value to inspect, convert or format.
+        :type value: object
+
+        :returns: None.
+        :rtype: None
+        """
         setattr(self, key, value)
 
 
 def _write_targetdepth_outputs(command, sample_name="sample"):
+    """
+    Build or evaluate the write targetdepth outputs fixture for the regression case.
+
+    :param command: Command and arguments passed to the external process.
+    :type command: str or sequence[str]
+    :param sample_name: Sample identifier used in table columns and output names. Defaults
+        to ``'sample'``.
+    :type sample_name: str
+
+    :returns: None.
+    :rtype: None
+    """
     stage_dir = command[command.index("-o") + 1]
     output_name = command[command.index("-n") + 1]
     depth_header = f"chr\tstart\tend\texon\tgc\tmap\t{sample_name}\n"
@@ -36,14 +59,13 @@ def _write_targetdepth_outputs(command, sample_name="sample"):
         handle.write(depth_header)
         handle.write(depth_row)
 
-    if "-d" in command:
+    if "-a" in command:
         with open(
-            os.path.join(stage_dir, f"{output_name}.per.base.coverage.bed"),
+            os.path.join(stage_dir, f"{sample_name}.bam_autosomal_coverage.txt"),
             "w",
             encoding="utf-8",
         ) as handle:
-            handle.write(depth_header)
-            handle.write(depth_row)
+            handle.write("4200\t100\n")
 
     with open(
         os.path.join(stage_dir, "summary_metrics.log"),
@@ -62,6 +84,15 @@ def _write_targetdepth_outputs(command, sample_name="sample"):
 
 class ConditionalCoverageTestCase(unittest.TestCase):
     def _run_read_depth(self, single_exon_cnv):
+        """
+        Build or evaluate the run read depth fixture for the regression case.
+
+        :param single_exon_cnv: Single-exon option override supplied to the settings fixture.
+        :type single_exon_cnv: bool
+
+        :returns: Constructed or evaluate the run read depth fixture for the regression case.
+        :rtype: tuple[object, object, object, object]
+        """
         temporary_directory = tempfile.TemporaryDirectory()
         output_dir = temporary_directory.name
         sample = SampleStub(name="sample")
@@ -76,6 +107,17 @@ class ConditionalCoverageTestCase(unittest.TestCase):
         }
 
         def fake_run(command, **kwargs):
+            """
+            Build or evaluate the fake run fixture for the regression case.
+
+            :param command: Command and arguments passed to the external process.
+            :type command: str or sequence[str]
+            :param kwargs: Additional keyword arguments forwarded to the wrapped operation.
+            :type kwargs: dict
+
+            :returns: Constructed or evaluate the fake run fixture for the regression case.
+            :rtype: object
+            """
             _write_targetdepth_outputs(command)
             return SimpleNamespace(returncode=0)
 
@@ -93,10 +135,16 @@ class ConditionalCoverageTestCase(unittest.TestCase):
         return temporary_directory, sample, result, mocked_run.call_args.args[0]
 
     def test_exome_mode_skips_per_base_coverage(self):
+        """
+        Verify exome mode skips per base coverage.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         temporary_directory, sample, result, command = self._run_read_depth(False)
         try:
-            self.assertNotIn("-d", command)
-            self.assertIsNone(result["per_base_coverage"])
+            self.assertNotIn("-a", command)
+            self.assertIsNone(result["autosomal_coverage"])
             self.assertEqual(sample.mean_coverage, 42.0)
             self.assertTrue(
                 os.path.isfile(
@@ -107,14 +155,28 @@ class ConditionalCoverageTestCase(unittest.TestCase):
             temporary_directory.cleanup()
 
     def test_single_exon_mode_keeps_per_base_coverage(self):
+        """
+        Verify single exon mode keeps per base coverage.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         temporary_directory, _sample, result, command = self._run_read_depth(True)
         try:
-            self.assertIn("-d", command)
-            self.assertTrue(os.path.isfile(result["per_base_coverage"]))
+            self.assertIn("-a", command)
+            self.assertNotIn("-d", command)
+            divisors = normalize.per_base_divisors(result["autosomal_coverage"])
+            self.assertEqual(divisors, {"sample": 42.0})
         finally:
             temporary_directory.cleanup()
 
     def test_normalization_skips_per_base_stage_for_exomes(self):
+        """
+        Verify normalization skips per base stage for exomes.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         with tempfile.TemporaryDirectory() as output_dir:
             bed = os.path.join(output_dir, "panel.bed")
             with open(bed, "w", encoding="utf-8") as handle:
@@ -140,22 +202,27 @@ class ConditionalCoverageTestCase(unittest.TestCase):
                 "unified_raw_depth": raw_depth,
                 "output_name": "cohort",
                 "output_dir": output_dir,
-                "use_baseline_db": False,
                 "offtarget": False,
                 "single_exon_cnv": False,
             }
 
             with patch.object(
                 normalize, "normalize_exon_level", return_value=normalized_df
-            ), patch.object(normalize, "normalize_per_base") as mocked_per_base:
+            ), patch.object(normalize, "per_base_divisors") as mocked_divisors:
                 normalize.launch_normalization([sample], analysis, {})
 
-            mocked_per_base.assert_not_called()
-            self.assertIsNone(analysis["normalized_per_base"])
+            mocked_divisors.assert_not_called()
+            self.assertIsNone(analysis["per_base_divisors"])
 
 
 class ReferenceSelectionTestCase(unittest.TestCase):
     def test_raw_threshold_and_maximum_reference_count_are_enforced(self):
+        """
+        Verify raw threshold and maximum reference count are enforced.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         names = ["sample", "ref1", "ref2", "ref3", "poor"]
         raw_values = {
             "sample": [1.0, 0.95, 0.90, 0.86, 0.80],
@@ -175,7 +242,7 @@ class ReferenceSelectionTestCase(unittest.TestCase):
             cluster.cluster_samples(
                 correlation_file,
                 [sample],
-                {"use_baseline_db": False},
+                {},
                 min_correlation=0.85,
                 min_refs=2,
                 max_refs=2,
@@ -190,6 +257,12 @@ class ReferenceSelectionTestCase(unittest.TestCase):
             self.assertEqual(sample.analyzable, "True")
 
     def test_insufficient_high_quality_references_marks_sample_unanalyzable(self):
+        """
+        Verify insufficient high quality references marks sample unanalyzable.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         similarity = pd.DataFrame(
             [[1.0, 0.96], [0.96, 1.0]],
             index=["sample", "ref1"],
@@ -202,7 +275,7 @@ class ReferenceSelectionTestCase(unittest.TestCase):
             cluster.cluster_samples(
                 correlation_file,
                 [sample],
-                {"use_baseline_db": False},
+                {},
                 min_correlation=0.85,
                 min_refs=2,
                 max_refs=3,
@@ -212,21 +285,36 @@ class ReferenceSelectionTestCase(unittest.TestCase):
 
 class AtomicAndSegmentationTestCase(unittest.TestCase):
     def test_atomic_output_preserves_previous_file_after_failure(self):
+        """
+        Verify atomic output preserves previous file after failure.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        :raises RuntimeError: interrupted.
+        """
         with tempfile.TemporaryDirectory() as output_dir:
             output_file = os.path.join(output_dir, "stage.tsv")
             with open(output_file, "w", encoding="utf-8") as handle:
                 handle.write("old\n")
 
-            with self.assertRaises(RuntimeError):
-                with atomic_output_path(output_file) as temporary_path:
-                    with open(temporary_path, "w", encoding="utf-8") as handle:
-                        handle.write("new\n")
-                    raise RuntimeError("interrupted")
+            with (
+                self.assertRaises(RuntimeError),
+                atomic_output_path(output_file) as temporary_path,
+            ):
+                with open(temporary_path, "w", encoding="utf-8") as handle:
+                    handle.write("new\n")
+                raise RuntimeError("interrupted")
 
             with open(output_file, "r", encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), "old\n")
 
     def test_manifest_rejects_output_when_an_input_changes(self):
+        """
+        Verify manifest rejects output when an input changes.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         with tempfile.TemporaryDirectory() as output_dir:
             input_file = os.path.join(output_dir, "input.tsv")
             output_file = os.path.join(output_dir, "output.tsv")
@@ -266,6 +354,12 @@ class AtomicAndSegmentationTestCase(unittest.TestCase):
             )
 
     def test_invalid_truncated_table_is_rejected(self):
+        """
+        Verify invalid truncated table is rejected.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         with tempfile.TemporaryDirectory() as output_dir:
             output_file = os.path.join(output_dir, "truncated.tsv")
             with open(output_file, "w", encoding="utf-8") as handle:
@@ -279,6 +373,12 @@ class AtomicAndSegmentationTestCase(unittest.TestCase):
             )
 
     def test_vcf_requires_complete_header(self):
+        """
+        Verify vcf requires complete header.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         with tempfile.TemporaryDirectory() as output_dir:
             valid_vcf = os.path.join(output_dir, "valid.vcf")
             with open(valid_vcf, "w", encoding="utf-8") as handle:
@@ -294,20 +394,62 @@ class AtomicAndSegmentationTestCase(unittest.TestCase):
             self.assertFalse(validate_vcf_file(truncated_vcf))
 
     def test_segmentation_has_no_per_target_console_output_and_is_resumable(self):
+        """
+        Verify segmentation has no per target console output and is resumable.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         class FakeHmm:
             def __init__(self, *_args, **_kwargs):
+                """
+                Initialize the instance and retain the supplied configuration.
+
+                :param _args: Additional positional arguments forwarded to the wrapped operation.
+                :type _args: tuple
+                :param _kwargs: Additional keyword arguments forwarded to the wrapped operation.
+                :type _kwargs: dict
+
+                :returns: None.
+                :rtype: None
+                """
                 pass
 
-            def fit_dispersion(self, **_kwargs):
+            def fit_dispersion(self):
+                """
+                Build or evaluate the fit dispersion fixture for the regression case.
+
+                :returns: Constructed or evaluate the fit dispersion fixture for the regression case.
+                :rtype: float
+                """
                 return 0.1
 
             def forward(self):
+                """
+                Build or evaluate the forward fixture for the regression case.
+
+                :returns: None.
+                :rtype: None
+                """
                 return None
 
             def decode(self):
+                """
+                Build or evaluate the decode fixture for the regression case.
+
+                :returns: Constructed or evaluate the decode fixture for the regression case.
+                :rtype: tuple[numpy.ndarray, list]
+                """
                 return np.array([2, 2]), [[0, 0, 0.9], [0, 0, 0.8]]
 
             def posterior_decoding(self):
+                """
+                Build or evaluate the posterior decoding fixture for the regression case.
+
+                :returns: Constructed or evaluate the posterior decoding fixture for the regression
+                    case.
+                :rtype: numpy.ndarray
+                """
                 return np.array(
                     [
                         [0.03, 0.03, 0.90, 0.02, 0.02],
@@ -315,10 +457,14 @@ class AtomicAndSegmentationTestCase(unittest.TestCase):
                     ]
                 )
 
-            def calculate_map(self):
-                return None, [0.9, 0.8]
-
             def compute_log_likelihood(self):
+                """
+                Build or evaluate the compute log likelihood fixture for the regression case.
+
+                :returns: Constructed or evaluate the compute log likelihood fixture for the regression
+                    case.
+                :rtype: list
+                """
                 return [[-2.0, -1.0, -0.1], [-2.0, -1.0, -0.2]]
 
         with tempfile.TemporaryDirectory() as output_dir:
@@ -353,6 +499,18 @@ class AtomicAndSegmentationTestCase(unittest.TestCase):
 
             class FailingHmm:
                 def __init__(self, *_args, **_kwargs):
+                    """
+                    Initialize the instance and retain the supplied configuration.
+
+                    :param _args: Additional positional arguments forwarded to the wrapped operation.
+                    :type _args: tuple
+                    :param _kwargs: Additional keyword arguments forwarded to the wrapped operation.
+                    :type _kwargs: dict
+
+                    :returns: None.
+                    :rtype: None
+                    :raises AssertionError: validated outputs should have been reused.
+                    """
                     raise AssertionError("validated outputs should have been reused")
 
             with patch.object(segment, "CustomHMM", FailingHmm), patch.object(

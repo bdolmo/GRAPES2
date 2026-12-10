@@ -1,0 +1,22 @@
+{
+  "title": "CREv4 exome (on-target only)",
+  "run_id": "CREV4",
+  "bam_dir": "/media/bdelolmo/Lexar/Exomes_UDMMP/BAMS",
+  "bed": "/media/bdelolmo/Lexar/Exomes_UDMMP/BAMS_QC_INICIAL_CREV4/S34226467_Covered.bed",
+  "fasta": "/home/bdelolmo/REF_DIR/hg19/ucsc.hg19.fasta",
+  "genome": "hg19",
+  "snv_cache": "/media/bdelolmo/Lexar/Exomes_UDMMP/CREV4_benchmarks/snvs",
+  "sample_groups": "crev4_sample_groups.tsv",
+  "grapes_args": "",
+  "events_per_sample": 200,
+  "size_weights": "1 exon=57,2 exons=40,3-5 exons=40,6-10 exons=30,whole gene=30,large 1-10 Mb=3",
+  "threads": 4,
+  "jobs": 2,
+  "bamulator_threads": 2,
+  "methods": {
+    "cohort": {"args": [], "mode": "cohort"},
+    "panel": {"args": ["--reference_panel",
+                       "/media/bdelolmo/Lexar/Exomes_UDMMP/GRAPES2_REF_CREV4_v4_no_offtarget/CREV4.grapes2.ref.parquet"],
+              "mode": "per_sample"}
+  }
+}

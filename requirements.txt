@@ -1,7 +1,6 @@
 pip
 natsort>=7.1.1
 Cython==0.29.34
-hmmlearn>=0.2.7
 pandas==2.2.0
 numpy==1.23.3
 matplotlib>=3.8.2
@@ -11,7 +10,6 @@ pybedtools>=0.9.1
 adjustText>=0.7.3
 PyYAML>=6.0
 statsmodels>=0.14.1
-intervaltree
-SQLAlchemy
 scikit_learn
 wget
+pyarrow>=14

@@ -1,56 +1,51 @@
+CXX ?= g++
+CC ?= gcc
+PKG_CONFIG ?= pkg-config
+CXXFLAGS ?= -O3 -Wall -Wextra
+LDFLAGS ?= -static
+# Use the same modern HTSlib prefix and BamReader header as TargetDepth.
+HTSLIB_PREFIX ?= $(if $(wildcard ../TargetDepth/.build/htslib-1.25/lib/pkgconfig/htslib.pc),$(abspath ../TargetDepth/.build/htslib-1.25))
+ifneq ($(strip $(HTSLIB_PREFIX)),)
+HTSLIB_PC := $(abspath $(HTSLIB_PREFIX))/lib/pkgconfig/htslib.pc
+else
+HTSLIB_PC := htslib
+endif
+HTSLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(HTSLIB_PC) 2>/dev/null)
+HTSLIB_LIBS := $(shell $(PKG_CONFIG) --static --libs $(HTSLIB_PC) 2>/dev/null)
 
-CC=g++
-CFLAGS= -std=c++11 -pthread -g
-RM=rm
+BUILD_DIR := .build/grapes_sv2
+SOURCES := $(wildcard src/*.cpp)
+OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SOURCES))
+CONFIG := $(BUILD_DIR)/build-config
 
-SEQLIB= ../SeqLib
-INC= -I ../htslib -I ../SeqLib/htslib/htslib -I ../SeqLib -L ../SeqLib/htslib
-LIB= -L ../SeqLib/htslib -L ../SeqLib/bin -Lhtslib
+# fermi-lite is compiled here, from the copy that SeqLib includes.
+FERMI_DIR ?= ../SeqLib/fermi-lite
+FERMI_BUILD_DIR := .build/fermi-lite
+FERMI_SOURCES := kthread misc bseq htab bfc rle rope mrope rld0 unitig mag bubble f_ksw
+FERMI_OBJS := $(patsubst %,$(FERMI_BUILD_DIR)/%.o,$(FERMI_SOURCES))
+# -fcommon: rle.h defines a table in every file that includes it, which GCC 10
+# and later reject without it.
+FERMI_CFLAGS ?= -O2 -w -fcommon
 
-
-%.o: src/%.c*
-	@echo ' Building file: $<'
-	@echo ' Invoking: GCC C++ Compiler'
-	$(CC) -I${SEQLIB} $(INC) $(LIB) -O2 -lhts -lseqlib   -lbwa -lfml -lboost_system -lboost_filesystem -lboost_timer -fopenmp -c -std=c++11 -o "$@" "$<"
-	@echo ' Finished building: $<'
-	@echo ' '
-
-all: GRAPES
-install: GRAPES
-
-
-OBJS += \
-grapes.o \
-Assembler.o \
-Aligner.o \
-alignContig.o \
-callSV.o\
-cnv.o \
-clusterSC.o \
-clusterDiscordant.o \
-dna2bit.o \
-excludeRegion.o \
-largeSV.o\
-Trimmer.o \
-Utils.o \
-smallSV.o\
-SV.o \
-ssw_cpp.o \
-ssw.o\
-varCall.o\
-hashAligner.o\
-
-
-GRAPES: $(OBJS)
-	@echo ' Building target: $@'
-	@echo ' Invoking: GCC C++ Linker' 
-	$(CC) -o $@ $(CFLAGS) $(OBJS) $(LIB)  $(INC) -I${SEQLIB} -static -O2 -lhts  -lseqlib -lbwa -lfml -lboost_program_options -lboost_timer  -lboost_system -lboost_filesystem -fopenmp -lz -llzma -lbz2
-	export LD_LIBRARY_PATH=../SeqLib/htslib
-	@echo ' Finished building target: $@'
-	@echo ' '
-
+.PHONY: all install clean check-htslib FORCE grapes_sv2
+all: grapes_sv2
+install: grapes_sv2
+check-htslib:
+	@$(PKG_CONFIG) --atleast-version=1.17 $(HTSLIB_PC) || { echo 'HTSlib >= 1.17 required; use bin/TargetDepth/build_htslib.sh'; exit 1; }
+$(BUILD_DIR) $(FERMI_BUILD_DIR):
+	mkdir -p $@
+$(CONFIG): FORCE | $(BUILD_DIR) check-htslib
+	@printf '%s\n' '$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $(HTSLIB_CFLAGS) $(HTSLIB_LIBS) $(OBJS)' > $@.tmp
+	@cmp -s $@.tmp $@ || cp $@.tmp $@
+	@rm -f $@.tmp
+$(FERMI_BUILD_DIR)/%.o: $(FERMI_DIR)/%.c | $(FERMI_BUILD_DIR)
+	$(CC) $(FERMI_CFLAGS) -c $< -o $@
+$(BUILD_DIR)/%.o: src/%.cpp $(CONFIG)
+	$(CXX) $(CPPFLAGS) $(HTSLIB_CFLAGS) -I../TargetDepth/src -I$(FERMI_DIR) $(CXXFLAGS) -std=c++17 -fopenmp -MMD -MP -c $< -o $@
+$(BUILD_DIR)/grapes_sv2: $(OBJS) $(FERMI_OBJS) $(CONFIG)
+	$(CXX) $(CXXFLAGS) -fopenmp $(LDFLAGS) $(OBJS) $(FERMI_OBJS) $(HTSLIB_LIBS) -lz -lm -lpthread -o $@
+grapes_sv2: $(BUILD_DIR)/grapes_sv2
+	cp $< $@
 clean:
-	@echo ' Removing object files: $(OBJS)'
-	$(RM) *.o
-
-
+	rm -rf .build
+-include $(OBJS:.o=.d)

@@ -11,37 +11,100 @@ It is designed to provide a more streamlined way to obtain coverage and count me
 Installation
 ============
 
-Building and running TargetDepth from source requires a GNU-like environment with 
+Building TargetDepth requires a C++11 compiler, GNU Make, pkg-config, Boost
+Program Options, and HTSlib >= 1.17. TargetDepth uses HTSlib directly and
+does not require SeqLib. Its raw-record reader is adapted from BAMulator.
+The Python wrapper requires Python 3 and the GRAPES2 Python dependencies.
 
-1. GCC
-2. GNU Make
-3. Perl 5.14 or later
-4. Boost library. Which can be downloaded at Boost: http://www.boost.org (also available as package libboost-dev for Ubuntu and Debian)
+On Debian/Ubuntu, the private static build needs:
 
-optional:
----------
-- it is required to have SAMtools on PATH to obtain the toal number of reads.
+    sudo apt-get install build-essential pkg-config curl libboost-program-options-dev \
+        zlib1g-dev libbz2-dev liblzma-dev libdeflate-dev
 
-CPAN dependencies
------------------
-- Parallel::ForkManager
+From the GRAPES2 repository root, build the pinned HTSlib 1.25 release with
+libdeflate and rebuild TargetDepth:
+
+    bash bin/TargetDepth/build_htslib.sh
+    bin/TargetDepth/TargetDepth --version
+
+The script verifies the release archive's SHA-256 checksum and builds into
+bin/TargetDepth/.build/. It requires no system-wide library installation.
+libcurl and plugins are disabled for this static build, which supports local
+alignment files. GRAPES-SV2 shares this HTSlib prefix and src/BamReader.h;
+its build is described in ../grapes_sv/README.md.
+TARGETDEPTH_BUILD_JOBS controls build parallelism (default: 2).
+
+Alternatively, use an installed modern HTSlib and its development headers:
+
+    make -C bin/TargetDepth HTSLIB_PREFIX= all
+
+An explicit HTSLIB_PREFIX=/path/to/install selects another private HTSlib.
+Without an override, make uses the pinned private installation when present,
+otherwise the installation found by pkg-config. --version reports the actual
+linked HTSlib version and whether it includes libdeflate. Installing libdeflate
+alone does not enable it in an HTSlib that was built without that feature.
+
+SnvPileup
+=========
+The same makefile builds SnvPileup (src/SnvPileup.cpp), which GRAPES2 uses to
+find the SNVs inside CNV calls. It piles up the reads of a list of regions with
+the HTSlib settings of pysam's pileup (samtools stepper) and writes one line per
+SNV:
+
+    SnvPileup -i sample.bam -g genome.fa -b regions.bed -o snvs.tsv \
+        [--min_mapping_quality 50] [--min_base_quality 20] \
+        [--min_depth 30] [--min_alt_reads 10] [--max_insertion 1]
 
 Usage
 =====
 TargetDepth can be used in two ways:
 ------------------------------------
 
- 1. (Recommended) Use the perl targetDepth.pl which provides a useful interface and some nice properties:
-	- Multi-core support. Improves up to 4 CPUs.
+ 1. (Recommended) Use the Python target_depth.py wrapper:
+	- Multiple worker processes, one BAM per worker (-t).
 	- BAMs can be fed by multiple ways:
 		option1: introducing input directory. All bam files present will be analyzed.
 		option2: Introduce comma-separated bams (-i BAM1,BAM2..).
 		option3: Specify bam paths in a text file (one path per line).
 	- More compact output files
 
+    The older targetDepth.pl wrapper requires Perl and Parallel::ForkManager.
+
  2. Use the binary ./TargetDepth. Some limitations are:
 	- No multithreading support
 	- No input directory option for catching BAM files.
+
+
+Depth calculation performance
+=============================
+
+Per-base coverage uses a difference array: each read contributes a start
+and an end event, then a prefix sum produces the depths. For a target with
+N overlapping reads and L bases this takes O(N + L), replacing the original
+O(N * L) loop. Read lengths are obtained directly from BAM metadata without
+decoding the sequences. Coverage summaries use 64-bit totals and base
+counters instead of retaining every base's depth across all targets.
+
+The existing coverage definition is preserved, including inclusive target
+and read endpoints and use of the final overlapping read's query length for
+all reads in a target. CIGAR operations are not used to calculate per-base
+coverage. These legacy semantics need separate consideration if changing
+the biological definition of depth.
+
+Rebuild from the GRAPES2 repository root after changing C++ source:
+
+    make -C bin/TargetDepth all
+
+The Python wrapper target_depth.py uses -t workers to process separate BAMs
+in parallel; this does not split an individual BAM between workers. Omitting
+-d avoids generating and merging per-base output when only counts are needed.
+Mean coverage summary columns are zero when -d is not requested.
+In GRAPES2, --skip_single_exon_cnv also omits per-base extraction and disables
+single-exon CNV reanalysis.
+
+Run the coverage regression tests from the repository root:
+
+    python3 -m unittest discover -s test -p 'test_targetdepth.py' -v
 
 
 License

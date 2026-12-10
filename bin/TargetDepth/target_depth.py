@@ -13,14 +13,41 @@ from pathlib import Path
 from collections import defaultdict
 
 def which(program):
+    """
+    Locate an executable on the current PATH.
+
+    :param program: Executable name or path to locate.
+    :type program: str
+
+    :returns: Locate an executable on the current PATH.
+    :rtype: str or None
+    """
     return shutil.which(program)
 
 def run_cmd(command):
+    """
+    Run a shell command with its standard output and error discarded.
+
+    :param command: Command and arguments passed to the external process.
+    :type command: str or sequence[str]
+
+    :returns: None.
+    :rtype: None
+    """
     subprocess.run(command, shell=True, 
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def get_total_reads(bam_file):
+    """
+    Count mapped reads from the BAM index statistics.
+
+    :param bam_file: Path to the sample's BAM or CRAM alignment file.
+    :type bam_file: str or pathlib.Path
+
+    :returns: Count mapped reads from the BAM index statistics.
+    :rtype: int
+    """
     total_reads = 0
     for stat in pysam.idxstats(bam_file).splitlines():
         fields = stat.split('\t')
@@ -29,6 +56,16 @@ def get_total_reads(bam_file):
 
 
 def process_bam(bam_args):
+    """
+    Run TargetDepth for one BAM when its requested output files are absent.
+
+    :param bam_args: BAM filename, parsed TargetDepth options and requested depth flags for
+        one worker.
+    :type bam_args: tuple
+
+    :returns: None.
+    :rtype: None
+    """
     bam_file, args, depth_option = bam_args
     """ """
     # Determine the directory in which the Python script is located
@@ -60,7 +97,17 @@ def process_bam(bam_args):
 
 
 def merge_files(file_list, output_file):
-    """ """
+    """
+    Merge per-sample TargetDepth tables into a cohort table in input-file order.
+
+    :param file_list: Per-sample TargetDepth output files to merge in column order.
+    :type file_list: sequence[str or pathlib.Path]
+    :param output_file: Destination path for the generated output.
+    :type output_file: str or pathlib.Path
+
+    :returns: None.
+    :rtype: None
+    """
     # Extract sample names from file names
     sample_names = [os.path.basename(f).replace("_counts.bed", "")\
         .replace("_coverage.bed", "").replace(".bam", "") for f in file_list]
@@ -109,11 +156,18 @@ def merge_files(file_list, output_file):
 
 
 def main():
+    """
+    Parse TargetDepth wrapper options and extract and merge the requested sample metrics.
+
+    :returns: None.
+    :rtype: None
+    """
     parser = argparse.ArgumentParser(description="Extract read depth metrics from a list of files")
     parser.add_argument('-i', '--input', required=True, help="Input BAM/s. Options: directory, comma-separated bams, or file with bam paths")
     parser.add_argument('-o', '--outdir', default='.', help="Output directory")
     parser.add_argument('-c', '--report_counts', action='store_true', help="Report exon counts")
     parser.add_argument('-d', '--report_coverage', action='store_true', help="Report per base coverage")
+    parser.add_argument('-a', '--autosomal_coverage', action='store_true', help="Sum the per-base coverage of the autosomal target bases (no per-base table)")
     parser.add_argument('-b', '--bed', required=True, help="BED regions file")
     parser.add_argument('-n', '--output_name', required=True, help="Output name")
     parser.add_argument('-g', '--genome', required=True, help="Genome file in FASTA format")
@@ -141,6 +195,8 @@ def main():
         depth_option = '-c'
     elif args.report_coverage:
         depth_option = '-d'
+    if args.autosomal_coverage:
+        depth_option = f"{depth_option} -a"
 
     bams = []
     if os.path.isdir(args.input):
@@ -195,7 +251,11 @@ def main():
                 sample = data[0]
                 sample_bam = ""
                 for bam in bams:
-                    if sample in bam:
+                    # exact match on the file name (substring matching paired
+                    # e.g. NA24149 with NA24149A.bam)
+                    stem = os.path.basename(bam)
+                    stem = stem[:-4] if stem.endswith(".bam") else stem
+                    if sample in (stem, os.path.basename(bam)):
                         sample_bam = bam
                 # sample_bam = os.path.join(args.input, sample)
                 total_reads = get_total_reads(sample_bam)

@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 annotations/mappability
+annotations/mask
 test_dataset/
 test_lic/
 test_multiple/

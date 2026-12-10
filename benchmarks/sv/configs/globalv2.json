@@ -1,0 +1,6 @@
+{
+  "dataset": "AGILENT_GLOBAL_V2",
+  "bed": "/media/bdelolmo/Lexar/Exomes_UDMMP/AGILENT_GLOBAL_V2_BAMS/AGILENT_GLOBAL_V2.bed",
+  "fasta": "/home/bdelolmo/REF_DIR/hg19/ucsc.hg19.fasta",
+  "genome_version": "hg19"
+}

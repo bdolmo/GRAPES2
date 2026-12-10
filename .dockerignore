@@ -15,19 +15,21 @@ venv
 .venv
 *.egg-info
 
-# Build-only C++ artifacts: GRAPES and TargetDepth are statically linked
-# (verified with ldd), so the SeqLib/htslib source+build trees aren't
-# needed at runtime. bin/offtarget and bin/samtools are unused by the
-# Python pipeline (verified: never referenced anywhere in modules/*.py).
-bin/SeqLib
+# Legacy build trees are not needed at runtime. The SV2 sources and shared
+# reader remain in the context so the native builder can compile grapes_sv2.
+# fermi-lite is needed to compile grapes_sv2.
+bin/SeqLib/*
+!bin/SeqLib/fermi-lite/
+bin/SeqLib/fermi-lite/*.o
+bin/SeqLib/fermi-lite/*.a
+bin/SeqLib/fermi-lite/fml-asm
 bin/htslib
-bin/offtarget
-bin/samtools
-bin/grapes_sv/*.o
-bin/grapes_sv/src
-bin/grapes_sv/test.txt
+bin/grapes_sv/old
+bin/grapes_sv/.build
 bin/TargetDepth/*.o
-bin/TargetDepth/src
+bin/TargetDepth/.build
+bin/TargetDepth/src/*
+!bin/TargetDepth/src/BamReader.h
 bin/TargetDepth/LICENSE.txt
 bin/TargetDepth/README
 bin/TargetDepth/targetDepth.pl

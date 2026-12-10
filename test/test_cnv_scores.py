@@ -15,6 +15,12 @@ from modules.vcf import export_vcf_calls_to_bed
 
 class CnvQualityTestCase(unittest.TestCase):
     def test_single_exon_returns_named_bounded_components(self):
+        """
+        Verify single exon returns named bounded components.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         components = score_single_exon(
             "DEL",
             posterior_prob=0.9,
@@ -46,6 +52,12 @@ class CnvQualityTestCase(unittest.TestCase):
             self.assertLessEqual(value, 1.0)
 
     def test_multi_exon_quality_uses_hmm_posterior(self):
+        """
+        Verify multi exon quality uses hmm posterior.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         common = dict(
             svtype="DUP",
             sampleStd=0.12,
@@ -62,6 +74,12 @@ class CnvQualityTestCase(unittest.TestCase):
         self.assertAlmostEqual(high - low, 0.2)
 
     def test_roi_support_is_monotonic_without_eight_target_jump(self):
+        """
+        Verify roi support is monotonic without eight target jump.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         common = dict(
             svtype="DUP",
             posterior_prob=0.9,
@@ -83,6 +101,12 @@ class CnvQualityTestCase(unittest.TestCase):
         self.assertLess(eight["CNV_QUALITY"], 1.0)
 
     def test_deletion_and_duplication_use_positive_symmetric_dispersion(self):
+        """
+        Verify deletion and duplication use positive symmetric dispersion.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         common = dict(
             posterior_prob=0.9,
             sampleStd=0.12,
@@ -106,11 +130,23 @@ class CnvQualityTestCase(unittest.TestCase):
         self.assertAlmostEqual(deletion, duplication)
 
     def test_sample_quality_uses_raw_reference_correlation(self):
+        """
+        Verify sample quality uses raw reference correlation.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         low = compute_sample_quality(0.12, 1.0, 0.85)
         high = compute_sample_quality(0.12, 1.0, 0.95)
         self.assertGreater(high, low)
 
     def test_export_emits_quality_components_and_compatibility_alias(self):
+        """
+        Verify export emits quality components and compatibility alias.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         with tempfile.TemporaryDirectory() as output_dir:
             sample_dir = os.path.join(output_dir, "sample")
             os.mkdir(sample_dir)
@@ -154,7 +190,7 @@ class CnvQualityTestCase(unittest.TestCase):
                 fields = handle.readline().rstrip("\n").split("\t")
             info = fields[3]
             self.assertIn("HMM_POSTERIOR=0.9", info)
-            self.assertIn("QUALITY_MODEL=GRAPES2_HEURISTIC_V2", info)
+            self.assertNotIn("QUALITY_MODEL", info)
             self.assertIn("DISPERSION_SCORE=", info)
             self.assertIn("CNV_QUALITY=", info)
             self.assertIn("CNV_SCORE=", info)
@@ -167,6 +203,12 @@ class CnvQualityTestCase(unittest.TestCase):
             self.assertEqual(info_values["CNV_QUALITY"], info_values["CNV_SCORE"])
 
     def test_passing_bed_excludes_explicitly_filtered_vcf_records(self):
+        """
+        Verify passing bed excludes explicitly filtered vcf records.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         with tempfile.TemporaryDirectory() as output_dir:
             input_vcf = os.path.join(output_dir, "calls.vcf")
             output_bed = os.path.join(output_dir, "passing.bed")
@@ -179,7 +221,7 @@ class CnvQualityTestCase(unittest.TestCase):
                     "chr1\t100\t.\tN\t<DUP>\t.\tPASS\tEND=200;CNV_QUALITY=0.9\tGT\t0/1\n"
                 )
                 handle.write(
-                    "chr1\t300\t.\tN\t<DEL>\t.\tLow_RF_Score\tEND=400;CNV_QUALITY=0.8\tGT\t0/1\n"
+                    "chr1\t300\t.\tN\t<DEL>\t4\tLowQual\tEND=400;CNV_QUALITY=0.8\tGT\t0/1\n"
                 )
 
             export_vcf_calls_to_bed(

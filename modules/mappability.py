@@ -1,135 +1,82 @@
 #!/usr/bin/env python3
 
-import os
-import sys
-import re
 import logging
-import gzip
-from datetime import datetime
-from collections import defaultdict
+import os
 from pathlib import Path
-import pandas as pd
+
 import numpy as np
-import subprocess
-from natsort import natsorted, index_natsorted, order_by_index
 import pybedtools
-from collections import defaultdict
-from multiprocessing import Pool
+
+from modules.gc_content import annotation_is_current
 
 
 
-def split_bedfile(filename, num_chunks):
+def compute_target_mappability(gc_bed, mappability_bedgraph, map_bed):
     """
-    This function reads a bed file and splits it into smaller bed files.
+    Append the mean mappability (%) of each target to ``gc_bed``.
+
+    Only coordinates and a row index go through bedtools: bedtools truncates
+    records at ~1000 characters, and long target names (e.g. Agilent
+    transcript lists) used to corrupt the GC field and split targets across
+    several rows. Output keeps the input order and every target (0 when the
+    target has no mappability data).
+
+    :param gc_bed: Input or output BED carrying the annotation named by the parameter.
+    :type gc_bed: str or pathlib.Path
+    :param mappability_bedgraph: Mappability intervals or compressed uniquely mappable
+        blocks.
+    :type mappability_bedgraph: str or pathlib.Path
+    :param map_bed: Input or output BED carrying the annotation named by the parameter.
+    :type map_bed: str or pathlib.Path
+
+    :returns: Append the mean mappability (%) of each target to ``gc_bed``.
+    :rtype: str or pathlib.Path
     """
-    with open(filename) as f:
-        lines = f.readlines()
-    
-    chunk_size = len(lines) // num_chunks
-    chunks = [lines[i:i + chunk_size] for i in range(0, len(lines), chunk_size)]
+    with open(gc_bed) as handle:
+        rows = []
+        for line in handle:
+            if line.strip():
+                rows.append(line.rstrip("\n").split("\t"))
 
-    bed_chunks = []
-    for i, chunk in enumerate(chunks):
-        chunk_filename = f"{filename}_chunk_{i}.bed"
-        with open(chunk_filename, 'w') as f:
-            f.writelines(chunk)
-        bed_chunks.append(pybedtools.BedTool(chunk_filename))
-    
-    return bed_chunks
+    coordinate_lines = []
+    for i, r in enumerate(rows):
+        coordinate_lines.append(f"{r[0]}\t{r[1]}\t{r[2]}\t{i}\n")
+    coords = "".join(coordinate_lines)
+    targets = pybedtools.BedTool(coords, from_string=True)
+    overlaps = pybedtools.BedTool(mappability_bedgraph).intersect(targets, wo=True, stream=True)
 
-def intersect_beds(args):
-    a, b, output_file = args
-    c = a.intersect(b, wo=True, stream=True)
-    with open(output_file, "w") as f:
-        for line in c:
-            f.write(str(line))
+    mappability = np.zeros(len(rows))
+    for interval in overlaps:
+        fields = interval.fields
+        # bedgraph (chr, start, end, value) + target (chr, start, end, idx) + overlap
+        idx = int(fields[7])
+        size = int(fields[6]) - int(fields[5])
+        if size > 0:
+            mappability[idx] += float(fields[3]) * int(fields[8]) / size * 100
 
-
-def process_results(c):
-    map_dict = defaultdict(dict)
-
-    for line in c:
-        tmp = line.split("\t")
-        mappability = float(tmp[3])
-        size = int(tmp[6]) - int(tmp[5])
-        bases = int(tmp[-1])
-        marginal = ((mappability * bases) / size) * 100
-        coordinate = "\t".join(tmp[4:9])
-        if not coordinate in map_dict:
-            map_dict[coordinate] = marginal
-        else:
-            map_dict[coordinate] += marginal
-
-    return map_dict
-
-def annotate_mappability_bed(input_bed, mappability_bed, num_processes=3):
-    """ """
-    output_bed = input_bed.replace(".bed", ".map.bed")
-    if not os.path.isfile(output_bed):
-
-        msg = " INFO: Extracting off-target mappability"
-        logging.info(msg)
-
-        # Split input bed into chunks
-        a = pybedtools.BedTool(mappability_bed)
-        b_chunks = split_bedfile(input_bed, num_processes)  # Use the new split function
-
-        temp_files = [f'temp_{i}.bed' for i in range(num_processes)]
-        # Use multiprocessing pool to process bed intersections in parallel
-        with Pool(processes=num_processes) as pool:  # Assuming num_processes here
-            pool.map(intersect_beds, [(a, b_chunk, temp_file) for b_chunk, temp_file in zip(b_chunks, temp_files)])
-
-        # Combine results
-        combined_results = {}
-        for temp_file in temp_files:
-            with open(temp_file, 'r') as f:
-                result = [line.strip() for line in f]
-                combined_results.update(process_results(result))
-            os.remove(temp_file)
-
-        with open(output_bed, "w") as o:
-            for region in combined_results:
-                o.write(region + "\t" + str(combined_results[region]) + "\n")
-
-    return output_bed
-
-
-# def annotate_mappability_bed(input_bed, mappability_bed):
-#     """ """
-#     output_bed = input_bed.replace(".bed", ".map.bed")
-#     if not os.path.isfile(output_bed):
-
-#         msg = " INFO: Extracting off-target mappability"
-#         logging.info(msg)
-
-#         a = pybedtools.BedTool(mappability_bed)
-#         b = pybedtools.BedTool(input_bed)
-#         c = a.intersect(b, wo=True, stream=True)
-#         map_dict = defaultdict(dict)
-
-#         for line in iter(c):
-#             line = str(line)
-#             line = line.rstrip()
-#             tmp = line.split("\t")
-#             mappability = float(tmp[3])
-#             size = int(tmp[6]) - int(tmp[5])
-#             bases = int(tmp[-1])
-#             marginal = ((mappability * bases) / size) * 100
-#             coordinate = "\t".join(tmp[4:9])
-#             if not coordinate in map_dict:
-#                 map_dict[coordinate] = marginal
-#             else:
-#                 map_dict[coordinate] += marginal
-
-#         o = open(output_bed, "w")
-#         for region in map_dict:
-#             o.write(region + "\t" + str(map_dict[region]) + "\n")
-#         o.close()
-#     return output_bed
+    with open(map_bed, "w") as out:
+        for row, value in zip(rows, mappability):
+            annotation = "\t".join(row[:5])
+            out.write(f"{annotation}\t{min(value, 100.0)}\n")
+    return map_bed
 
 
 def annotate_mappability(analysis_dict, ann_dict):
-    """ """
+    """
+    Add mean mappability to the GC-annotated targets (reused when still current) and
+    record the file as analysis_dict["map_bed"] and ["ready_bed"].
+
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata;
+        updated in place by pipeline stages.
+    :type analysis_dict: dict
+    :param ann_dict: Genome annotation paths, including relevant exclusion or mappability
+        resources.
+    :type ann_dict: dict[str, str]
+
+    :returns: Add mean mappability to the GC-annotated targets (reused when still current)
+        and record the file as analysis_dict["map_bed"] and ["ready_bed"].
+    :rtype: dict
+    """
 
     msg = " INFO: Extracting mappability"
     logging.info(msg)
@@ -139,30 +86,10 @@ def annotate_mappability(analysis_dict, ann_dict):
     map_bed_name = os.path.basename(gc_bed).replace(".gc.bed", ".map.bed")
     map_bed = str(Path(analysis_dict["output_dir"]) / map_bed_name)
 
-    if not os.path.isfile(map_bed):
-        a = pybedtools.BedTool(ann_dict["mappability"])
-        b = pybedtools.BedTool(gc_bed)
-        c = a.intersect(b, wo=True, stream=True)
-        map_dict = defaultdict(dict)
-
-        for line in iter(c):
-            line = str(line)
-            line = line.rstrip()
-            tmp = line.split("\t")
-            mappability = float(tmp[3])
-            size = int(tmp[6]) - int(tmp[5])
-            bases = int(tmp[-1])
-            marginal = ((mappability * bases) / size) * 100
-            coordinate = "\t".join(tmp[4:9])
-            if not coordinate in map_dict:
-                map_dict[coordinate] = marginal
-            else:
-                map_dict[coordinate] += marginal
-
-        o = open(map_bed, "w")
-        for region in map_dict:
-            o.write(region + "\t" + str(map_dict[region]) + "\n")
-        o.close()
+    # The key includes the GC column, so files from older versions with
+    # truncated names / corrupted GC fail this check and are rebuilt.
+    if not annotation_is_current(map_bed, gc_bed, key_columns=5):
+        compute_target_mappability(gc_bed, ann_dict["mappability"], map_bed)
     else:
         msg = " INFO: Skipping mappability extraction"
         logging.info(msg)

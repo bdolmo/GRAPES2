@@ -2,11 +2,13 @@
 # Builder: system build toolchain + Python deps, isolated to this stage
 # so none of it ends up in the final image.
 ########################################################################
-FROM public.ecr.aws/docker/library/python:3.11-slim-bookworm AS builder
+FROM public.ecr.aws/docker/library/python:3.11-slim-bookworm AS native-builder
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        g++ \
+        g++ gcc \
+        make pkg-config curl bzip2 \
+        libbz2-dev liblzma-dev libdeflate-dev \
         zlib1g-dev && \
     rm -rf /var/lib/apt/lists/*
 
@@ -15,6 +17,15 @@ ENV PATH="/opt/venv/bin:${PATH}"
 
 WORKDIR /usr/src/app/GRAPES2
 COPY requirements.txt .
+COPY bin/TargetDepth/build_htslib.sh bin/TargetDepth/build_htslib.sh
+RUN GRAPES_HTSLIB_ONLY=1 bash bin/TargetDepth/build_htslib.sh
+COPY bin/TargetDepth/src/BamReader.h bin/TargetDepth/src/BamReader.h
+COPY bin/grapes_sv/makefile bin/grapes_sv/makefile
+COPY bin/grapes_sv/src bin/grapes_sv/src
+COPY bin/SeqLib/fermi-lite bin/SeqLib/fermi-lite
+RUN make -C bin/grapes_sv -j2
+
+FROM native-builder AS builder
 RUN pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt && \
     # Cython/pip/setuptools/wheel are only needed to build packages during
@@ -38,6 +49,7 @@ COPY --from=builder /opt/venv /opt/venv
 
 WORKDIR /usr/src/app/GRAPES2
 COPY . .
+COPY --from=builder /usr/src/app/GRAPES2/bin/grapes_sv/grapes_sv2 bin/grapes_sv/grapes_sv2
 
 # Mappability annotation tracks (~460MB for hg19+hg38 combined) are not
 # shipped in the image. Supply them at runtime via a volume mount, e.g.:

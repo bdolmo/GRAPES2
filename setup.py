@@ -11,6 +11,15 @@ import pip
 # string in below ...
 
 def read(fname):
+    """
+    Read a packaging resource relative to the setup script.
+
+    :param fname: Path to the file read or written by this operation.
+    :type fname: str or pathlib.Path
+
+    :returns: Read a packaging resource relative to the setup script.
+    :rtype: str
+    """
     return open(os.path.join(os.path.dirname(__file__), fname)).read()
 
 class CustomInstall(install):
@@ -18,6 +27,15 @@ class CustomInstall(install):
     '''
 
     def __init__(self, dist):
+        """
+        Initialize the custom installation command for a distribution.
+
+        :param dist: Distribution passed to the setuptools installation command.
+        :type dist: setuptools.Distribution
+
+        :returns: None.
+        :rtype: None
+        """
         super(install, self).__init__(dist)
 
     # user_options = []
@@ -26,15 +44,31 @@ class CustomInstall(install):
     ]
     # This method must be implemented
     def initialize_options(self):
+        """
+        Keep the custom command option-initialization hook unchanged.
+
+        :returns: None.
+        :rtype: None
+        """
         pass
 
     # This method must be implemented
     def finalize_options(self):
+        """
+        Keep the custom command option-finalization hook unchanged.
+
+        :returns: None.
+        :rtype: None
+        """
         pass
 
     def run(self):
-        '''
-        '''
+        """
+        Execute the standard setuptools installation command.
+
+        :returns: None.
+        :rtype: None
+        """
         install.run(self)
 
 setup(
@@ -55,7 +89,6 @@ setup(
         'scipy>=1.5.4',
         'seaborn>=0.11.1',
         'pandas>=1.1.5',
-        'hmmlearn==0.2.7',
         'docx>=0.2.4',
         'PyYAML',
     ],

@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
 
-import os
-import sys
-import re
 import logging
-import gzip
-from datetime import datetime
+import os
 from collections import defaultdict
 from pathlib import Path
-import pandas as pd
-import numpy as np
-import subprocess
-from natsort import natsorted, index_natsorted, order_by_index
-import pybedtools
-from collections import defaultdict
+
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
+import numpy as np
+import pandas as pd
 import seaborn as sns
-from adjustText import adjust_text
+from natsort import natsorted
 
 pd.options.mode.chained_assignment = None  # default='warn'
 
 
-def _genomewide_scatter_style(point_count):
-    """Return a readable marker size and opacity for the target density."""
+def genomewide_scatter_style(point_count):
+    """
+    Return a readable marker size and opacity for the target density.
+
+    :param point_count: Maximum number of points retained in the plot.
+    :type point_count: int
+
+    :returns: A readable marker size and opacity for the target density.
+    :rtype: tuple[float, float]
+    """
     if point_count >= 100000:
         return 3.0, 0.18
     if point_count >= 50000:
@@ -33,8 +34,20 @@ def _genomewide_scatter_style(point_count):
     return 14.0, 0.70
 
 
-def _genomewide_y_limits(ratios, del_cutoff, dup_cutoff):
-    """Choose robust limits without allowing rare artifacts to flatten the plot."""
+def genomewide_y_limits(ratios, del_cutoff, dup_cutoff):
+    """
+    Choose robust limits without allowing rare artifacts to flatten the plot.
+
+    :param ratios: Log2 ratios or residuals aligned with the model's target rows.
+    :type ratios: numpy.ndarray
+    :param del_cutoff: Largest log2 depth ratio accepted as a deletion.
+    :type del_cutoff: float
+    :param dup_cutoff: Smallest log2 depth ratio accepted as a duplication.
+    :type dup_cutoff: float
+
+    :returns: Choose robust limits without allowing rare artifacts to flatten the plot.
+    :rtype: tuple[float, float]
+    """
     finite_ratios = pd.Series(ratios)[np.isfinite(ratios)]
     if finite_ratios.empty:
         return -1.5, 1.5
@@ -51,22 +64,31 @@ def _genomewide_y_limits(ratios, del_cutoff, dup_cutoff):
 def plot_normalization(sample_list, analysis_dict):
     """
     Plotting coverage normalization
+
+    :param sample_list: Samples participating in the analysis, in input order.
+    :type sample_list: list[Sample]
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata;
+        updated in place by pipeline stages.
+    :type analysis_dict: dict
+
+    :returns: Plotting coverage normalization.
+    :rtype: list[Sample]
     """
 
     df = pd.read_csv(analysis_dict["normalized_depth"], sep="\t")
 
     for sample in sample_list:
 
-        msg = (" INFO: Plotting normalized coverage for sample {}").format(sample.name)
+        msg = f" INFO: Plotting normalized coverage for sample {sample.name}"
         logging.info(msg)
 
-        png_name = ("{}.normalization.png").format(sample.name)
+        png_name = f"{sample.name}.normalization.png"
         normalization_plot = str(Path(analysis_dict["output_dir"]) / png_name)
         sample.add("normalization_plot", normalization_plot)
         if not os.path.isfile(normalization_plot):
 
-            normalized_gc_tag = ("{}_normalized_gc").format(sample.name)
-            normalized_map_tag = ("{}_normalized_map").format(sample.name)
+            normalized_gc_tag = f"{sample.name}_normalized_gc"
+            normalized_map_tag = f"{sample.name}_normalized_map"
 
             sns.set(font_scale=2)
             fig, axes = plt.subplots(2, 2, figsize=(25, 22))
@@ -134,7 +156,24 @@ def plot_normalization(sample_list, analysis_dict):
 
 
 def plot_gene(sample, sample_list, gene, analysis_dict):
-    """ """
+    """
+    Plot the log2 ratios of ``gene`` for ``sample`` against its controls
+    (<sample>.<gene>.png in the sample folder).
+
+    :param sample: Sample identifier whose gene-level ratios are plotted.
+    :type sample: str
+    :param sample_list: Samples participating in the analysis, in input order.
+    :type sample_list: list[Sample]
+    :param gene: Gene name or variant title displayed on the plot.
+    :type gene: str
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata;
+        updated in place by pipeline stages.
+    :type analysis_dict: dict
+
+    :returns: Plot the log2 ratios of ``gene`` for ``sample`` against its controls
+        (<sample>.<gene>.png in the sample folder).
+    :rtype: tuple[str, str]
+    """
 
     controls = []
     output_dir = ""
@@ -162,14 +201,14 @@ def plot_gene(sample, sample_list, gene, analysis_dict):
 
     all_ratios = []
     for idx,row in enumerate(df_dict):
-        sample_exons.append(row["exon"]+";"+str(row["start"]))
+        sample_exons.append(f'{row["exon"]};{row["start"]}')
         sample_ratios.append(float(row[sample_tag]))
         all_ratios.append(float(row[sample_tag]))
         for control in controls:
             if not control in row:
                 continue
             controls_ratios.append(float(row[control]))
-            exons_controls.append(row["exon"]+";"+str(row["start"]))
+            exons_controls.append(f'{row["exon"]};{row["start"]}')
             all_ratios.append(float(row[control]))
     plot_dict = {"controls": controls_ratios, "exons": exons_controls}
     if not "per_exon" in sample_object.analysis_json:
@@ -181,10 +220,6 @@ def plot_gene(sample, sample_list, gene, analysis_dict):
     sample_df = pd.DataFrame.from_dict(sample_dict)
     max_ratio = max(all_ratios) + 0.1
 
-    min_ratio = -3.5
-
-    # if min_ratio > -1:
-    #     min_ratio = -1
     with sns.axes_style("dark"):
         fig, axes = plt.subplots(1, figsize=(22, 7))
 
@@ -243,7 +278,19 @@ def plot_gene(sample, sample_list, gene, analysis_dict):
         
 
 def plot_single_exon_cnv(df, sample, variant_title):
-    """Plots single exon CNVs with advanced visualization and aesthetics."""
+    """
+    Plots single exon CNVs with advanced visualization and aesthetics.
+
+    :param df: Input table; row and column requirements are described above.
+    :type df: pandas.DataFrame
+    :param sample: Sample whose analysis attributes are read or updated.
+    :type sample: Sample
+    :param variant_title: Gene name or variant title displayed on the plot.
+    :type variant_title: str
+
+    :returns: None.
+    :rtype: None
+    """
     # Set the style
     sns.set(style="whitegrid", font_scale=1.2)
     
@@ -295,15 +342,6 @@ def plot_single_exon_cnv(df, sample, variant_title):
     plt.close(fig)
 
 
-def plot_svd_removal(df, png_file):
-
-    plt.figure(figsize=(10, 10))
-    sns.scatterplot(x='PC1', y='PC2', data=df)
-    plt.title('First two Principal Components')
-    plt.savefig(png_file, format='png', dpi=300)
-    plt.close()
-
-
 class CnvPlot:
     """
     Class for plotting cnvs
@@ -312,47 +350,84 @@ class CnvPlot:
     def __init__(
         self, cnr_file, cns_file, calls, sample, output_dir, dup_cutoff, del_cutoff
     ):
+        """
+        Keep the ratio, segment and call files of a sample, its output folder and the
+        deletion / duplication cutoffs drawn on the plots.
+
+        :param cnr_file: CNVkit-style per-target ratio or segmented call table.
+        :type cnr_file: str or pathlib.Path
+        :param cns_file: CNVkit-style per-target ratio or segmented call table.
+        :type cns_file: str or pathlib.Path
+        :param calls: Caller results or unmatched calls used to calculate benchmark metrics.
+        :type calls: pandas.DataFrame or sequence[dict]
+        :param sample: Sample whose analysis attributes are read or updated.
+        :type sample: Sample
+        :param output_dir: Directory containing the operation's inputs or outputs.
+        :type output_dir: str or pathlib.Path
+        :param dup_cutoff: Smallest log2 depth ratio accepted as a duplication.
+        :type dup_cutoff: float
+        :param del_cutoff: Largest log2 depth ratio accepted as a deletion.
+        :type del_cutoff: float
+
+        :returns: None.
+        :rtype: None
+        """
         # ratios
-        self._cnr_file = cnr_file
+        self.cnr_file = cnr_file
         # segments
-        self._cns_file = cns_file
+        self.cns_file = cns_file
         # calls
-        self._calls = calls
+        self.calls = calls
         # sample name
-        self._sample = sample
+        self.sample = sample
         # output directory
-        self._output_dir = output_dir
+        self.output_dir = output_dir
 
-        self._dup_cutoff = dup_cutoff
+        self.dup_cutoff = dup_cutoff
 
-        self._del_cutoff = del_cutoff
+        self.del_cutoff = del_cutoff
 
     def plot_genomewide(self, genomewide, by_chr, sample):
 
+        """
+        Draw the genome-wide log2 ratio plot of the sample (<sample>.genomewide.png),
+        with segments and calls.
+
+        :param genomewide: Render a genome-wide view rather than a single-gene plot.
+        :type genomewide: bool
+        :param by_chr: Group or facet plotted points by chromosome.
+        :type by_chr: bool
+        :param sample: Sample whose analysis attributes are read or updated.
+        :type sample: Sample
+
+        :returns: Draw the genome-wide log2 ratio plot of the sample (<sample>.genomewide.png),
+            with segments and calls.
+        :rtype: tuple[str, Sample]
+        """
         # Naming the genome plot
-        plot_name = "{}{}".format(self._sample, ".genomewide.png")
-        plot = str(Path(self._output_dir) / plot_name)
+        plot_name = f"{self.sample}.genomewide.png"
+        plot = str(Path(self.output_dir) / plot_name)
 
 
-        cnr_df = pd.read_csv(self._cnr_file, sep="\t")
+        cnr_df = pd.read_csv(self.cnr_file, sep="\t")
         cnr_df['chr'] = cnr_df['chr'].astype(str)  # Making sure the 'chr' column is string
         cnr_df = cnr_df.reindex(index=natsorted(cnr_df.index, key=lambda i: (cnr_df['chr'][i], cnr_df['start'][i])))
         cnr_df = cnr_df.reset_index(drop=True)  # Reset the index to maintain the new order
 
-        sample_ratio = self._sample + "_ratio"
+        sample_ratio = f"{self.sample}_ratio"
         cnr_df[sample_ratio] = pd.to_numeric(cnr_df[sample_ratio], errors="coerce")
         finite_mask = np.isfinite(cnr_df[sample_ratio])
         finite_ratios = cnr_df.loc[finite_mask, sample_ratio]
         if finite_ratios.empty:
             msg = (
-                " WARNING: No finite ratio values found for sample %s while "
+                f" WARNING: No finite ratio values found for sample {self.sample} while "
                 "plotting genomewide profile; using default y-axis limits"
             )
-            logging.warning(msg, self._sample)
-        min_limit, max_limit = _genomewide_y_limits(
+            logging.warning(msg)
+        min_limit, max_limit = genomewide_y_limits(
             finite_ratios,
-            self._del_cutoff,
-            self._dup_cutoff,
+            self.del_cutoff,
+            self.dup_cutoff,
         )
         
         # Setting chromosome color
@@ -379,14 +454,14 @@ class CnvPlot:
         if genomewide == True:
             sns.set_style("ticks")
             fig, ratio_plot = plt.subplots(figsize=(20, 7), dpi=180)
-            ratio_plot.set_title(self._sample, fontsize=20, pad=16)
+            ratio_plot.set_title(self.sample, fontsize=20, pad=16)
 
             finite_x = cnr_df.index.to_numpy()[finite_mask]
             finite_y = finite_ratios.to_numpy()
             finite_colors = (
                 cnr_df.loc[finite_mask, "chr"].map(palette_dict).to_numpy()
             )
-            marker_size, marker_alpha = _genomewide_scatter_style(len(finite_y))
+            marker_size, marker_alpha = genomewide_scatter_style(len(finite_y))
             lower_outliers = finite_y < min_limit
             upper_outliers = finite_y > max_limit
             visible_points = ~(lower_outliers | upper_outliers)
@@ -446,14 +521,14 @@ class CnvPlot:
             ratio_plot.set_ylabel("log2 Ratio", fontsize=20)
             ratio_plot.axhline(0, color="#687078", lw=0.7, alpha=0.55, zorder=0)
             ratio_plot.axhline(
-                self._dup_cutoff,
+                self.dup_cutoff,
                 ls="--",
                 color="#1769e0",
                 lw=1.1,
                 alpha=0.9,
             )
             ratio_plot.axhline(
-                self._del_cutoff,
+                self.del_cutoff,
                 ls="--",
                 color="#d62728",
                 lw=1.1,

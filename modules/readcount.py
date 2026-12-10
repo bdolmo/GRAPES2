@@ -1,21 +1,15 @@
-import os
-import sys
-from pathlib import Path
-import re
 import logging
-import subprocess
-import shutil
+import os
 import shlex
+import shutil
+import subprocess
 import tempfile
-import pandas as pd
-from functools import partial, reduce
-from modules.sample import Sample
-from modules.params import *
+from pathlib import Path
+
 from modules.gc_content import annotate_gc
 from modules.mappability import annotate_mappability
+from modules.sex_inference import infer_sample_sexes
 from modules.utils import (
-    atomic_output_path,
-    sort_bed_file,
     stage_manifest_matches,
     update_stage_manifest,
     validate_delimited_file,
@@ -24,14 +18,67 @@ from modules.utils import (
 
 READ_DEPTH_META_COLUMNS = ["chr", "start", "end", "exon", "gc", "map"]
 
+# TargetDepth -a writes one file per BAM with the sum of the per-base coverage
+# of the autosomal target bases and the number of those bases
+SAMPLE_AUTOSOMAL_COVERAGE_SUFFIX = ".bam_autosomal_coverage.txt"
+AUTOSOMAL_COVERAGE_COLUMNS = ["sample", "coverage_sum", "bases"]
 
-def _read_depth_outputs_valid(
+
+def autosomal_coverage_samples(autosomal_coverage_file):
+    """
+    Sample names of an autosomal coverage table (empty when it is missing or malformed).
+
+    :param autosomal_coverage_file: TargetDepth table containing autosomal coverage sums and
+        base counts per sample.
+    :type autosomal_coverage_file: str or pathlib.Path
+
+    :returns: Sample names of an autosomal coverage table (empty when it is missing or
+        malformed).
+    :rtype: set
+    """
+    if not validate_delimited_file(
+        autosomal_coverage_file,
+        required_columns=AUTOSOMAL_COVERAGE_COLUMNS,
+        min_columns=len(AUTOSOMAL_COVERAGE_COLUMNS),
+    ):
+        return set()
+    names = set()
+    with open(autosomal_coverage_file, encoding="utf-8") as handle:
+        handle.readline()
+        for line in handle:
+            fields = line.rstrip("\n").split("\t")
+            names.add(fields[0])
+    return names
+
+
+def read_depth_outputs_valid(
     unified_raw_depth,
     summary_log,
     sample_list,
-    per_base_coverage_file=None,
+    autosomal_coverage_file=None,
 ):
-    sample_names = [sample.name for sample in sample_list]
+    """
+    True when the TargetDepth outputs are complete: depth table with every sample,
+    summary log and, when required, the autosomal coverage of every sample.
+
+    :param unified_raw_depth: TargetDepth count table containing coordinate and sample
+        columns.
+    :type unified_raw_depth: str or pathlib.Path
+    :param summary_log: Path to the diagnostic log.
+    :type summary_log: str or pathlib.Path
+    :param sample_list: Samples participating in the analysis, in input order.
+    :type sample_list: list[Sample]
+    :param autosomal_coverage_file: TargetDepth table containing autosomal coverage sums and
+        base counts per sample. Defaults to ``None``.
+    :type autosomal_coverage_file: str or pathlib.Path or None
+
+    :returns: True when the TargetDepth outputs are complete: depth table with every sample,
+        summary log and, when required, the autosomal coverage of every sample.
+    :rtype: bool
+    """
+    sample_names = []
+    for sample in sample_list:
+        sample_names.append(sample.name)
     required_depth_columns = READ_DEPTH_META_COLUMNS + sample_names
     if not validate_delimited_file(
         unified_raw_depth,
@@ -51,18 +98,87 @@ def _read_depth_outputs_valid(
         min_columns=5,
     ):
         return False
-    if per_base_coverage_file is not None:
-        if not validate_delimited_file(
-            per_base_coverage_file,
-            required_columns=required_depth_columns,
-            min_columns=len(required_depth_columns),
-        ):
-            return False
+    if autosomal_coverage_file is not None:
+        covered_samples = autosomal_coverage_samples(autosomal_coverage_file)
+        for name in sample_names:
+            if name not in covered_samples:
+                return False
     return True
 
 
+def write_autosomal_coverage_table(stage_dir, output_path):
+    """
+    Gather the per-BAM autosomal coverage files of TargetDepth -a into one
+    table (sample, coverage_sum, bases) and delete them.
+
+    :param stage_dir: Temporary directory containing the stage outputs to validate.
+    :type stage_dir: str or pathlib.Path
+    :param output_path: Destination path for the generated output.
+    :type output_path: str or pathlib.Path
+
+    :returns: Gather the per-BAM autosomal coverage files of TargetDepth -a into one table
+        (sample, coverage_sum, bases) and delete them.
+    :rtype: str or pathlib.Path
+    """
+    rows = []
+    for sample_file in sorted(Path(stage_dir).glob(f"*{SAMPLE_AUTOSOMAL_COVERAGE_SUFFIX}")):
+        sample_name = sample_file.name.removesuffix(SAMPLE_AUTOSOMAL_COVERAGE_SUFFIX)
+        with open(sample_file, encoding="utf-8") as handle:
+            fields = handle.readline().split()
+        rows.append(f"{sample_name}\t{fields[0]}\t{fields[1]}\n")
+        sample_file.unlink()
+
+    header = "\t".join(AUTOSOMAL_COVERAGE_COLUMNS)
+    with open(output_path, "w", encoding="utf-8") as handle:
+        handle.write(f"{header}\n")
+        for row in rows:
+            handle.write(row)
+    return output_path
+
+
+def link_bams_by_sample_name(sample_list):
+    """
+    Temporary directory (local temp dir: symlinks may be unsupported on the
+    output drive) with ``<sample.name>.bam`` symlinks and their indexes.
+
+    :param sample_list: Samples participating in the analysis, in input order.
+    :type sample_list: list[Sample]
+
+    :returns: Temporary directory (local temp dir: symlinks may be unsupported on the output
+        drive) with ``<sample.name>.bam`` symlinks and their indexes.
+    :rtype: str
+    """
+    link_dir = tempfile.mkdtemp(prefix="grapes2-bams-")
+    for sample in sample_list:
+        if not getattr(sample, "bam", None):
+            continue
+        bam = os.path.abspath(sample.bam)
+        target = os.path.join(link_dir, f"{sample.name}.bam")
+        os.symlink(bam, target)
+        for index, suffix in ((f"{bam}.bai", ".bam.bai"), (f"{bam[:-4]}.bai", ".bam.bai"), (f"{bam}.csi", ".bam.csi")):
+            if os.path.isfile(index) and not os.path.exists(target[:-4] + suffix):
+                os.symlink(index, target[:-4] + suffix)
+    return link_dir
+
+
 def launch_read_depth(sample_list, analysis_dict, ngs_utils, ann_dict):
-    """ """
+    """
+    Read depth of every target for every sample (see extract_read_depth).
+
+    :param sample_list: Samples participating in the analysis, in input order.
+    :type sample_list: list[Sample]
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata;
+        updated in place by pipeline stages.
+    :type analysis_dict: dict
+    :param ngs_utils: Configured paths to external analysis executables.
+    :type ngs_utils: dict[str, str]
+    :param ann_dict: Genome annotation paths, including relevant exclusion or mappability
+        resources.
+    :type ann_dict: dict[str, str]
+
+    :returns: Read depth of every target for every sample (see extract_read_depth).
+    :rtype: tuple[list[Sample], dict]
+    """
     sample_list, analysis_dict = extract_read_depth(
         sample_list, analysis_dict, ngs_utils, ann_dict
     )
@@ -70,7 +186,26 @@ def launch_read_depth(sample_list, analysis_dict, ngs_utils, ann_dict):
 
 
 def extract_read_depth(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
-    """ """
+    """
+    Annotate the targets with GC and mappability, run TargetDepth on all BAMs and
+    infer each sample's sex. Validated outputs of an earlier run are reused.
+
+    :param sample_list: Samples participating in the analysis, in input order.
+    :type sample_list: list[Sample]
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata;
+        updated in place by pipeline stages.
+    :type analysis_dict: dict
+    :param ngs_utils_dict: Configured paths to external analysis executables.
+    :type ngs_utils_dict: dict[str, str]
+    :param ann_dict: Genome annotation paths, including relevant exclusion or mappability
+        resources.
+    :type ann_dict: dict[str, str]
+
+    :returns: Annotate the targets with GC and mappability, run TargetDepth on all BAMs and
+        infer each sample's sex. Validated outputs of an earlier run are reused.
+    :rtype: tuple[list[Sample], dict]
+    :raises RuntimeError: TargetDepth outputs failed final validation.
+    """
     analysis_dict = annotate_gc(analysis_dict)
     analysis_dict = annotate_mappability(analysis_dict, ann_dict)
     unified_depth_name = f'{analysis_dict["output_name"]}.read.counts.bed'
@@ -78,37 +213,47 @@ def extract_read_depth(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
     analysis_dict["unified_raw_depth"] = unified_raw_depth
 
 
+    # Single-exon confirmation needs each sample's mean autosomal per-base
+    # coverage; the per-base depth of its candidates is read later (call.py)
     needs_per_base_coverage = bool(analysis_dict.get("single_exon_cnv", True))
-    per_base_coverage_name = f'{analysis_dict["output_name"]}.per.base.coverage.bed'
-    per_base_coverage_file = str(
-        Path(analysis_dict["output_dir"]) / per_base_coverage_name
+    autosomal_coverage_name = f'{analysis_dict["output_name"]}.autosomal.coverage.tsv'
+    autosomal_coverage_file = str(
+        Path(analysis_dict["output_dir"]) / autosomal_coverage_name
     )
-    analysis_dict["per_base_coverage"] = (
-        per_base_coverage_file if needs_per_base_coverage else None
-    )
+    if needs_per_base_coverage:
+        analysis_dict["autosomal_coverage"] = autosomal_coverage_file
+    else:
+        analysis_dict["autosomal_coverage"] = None
 
     summary_log_name = "summary_metrics.log"
     summary_log = str(Path(analysis_dict["output_dir"]) / summary_log_name)
-    required_per_base_file = (
-        per_base_coverage_file if needs_per_base_coverage else None
-    )
-    read_depth_inputs = [
-        path
-        for path in [
-            analysis_dict.get("ready_bed"),
-            analysis_dict.get("reference"),
-            analysis_dict.get("bam_dir"),
-            *[getattr(sample, "bam", None) for sample in sample_list],
-        ]
-        if path and os.path.isfile(path)
+    if needs_per_base_coverage:
+        required_autosomal_file = autosomal_coverage_file
+    else:
+        required_autosomal_file = None
+    read_depth_inputs_candidates_items = []
+    for sample in sample_list:
+        read_depth_inputs_candidates_items.append(getattr(sample, "bam", None))
+    read_depth_inputs_candidates = [
+        analysis_dict.get("ready_bed"),
+        analysis_dict.get("reference"),
+        analysis_dict.get("bam_dir"),
+        *read_depth_inputs_candidates_items,
     ]
+    read_depth_inputs = []
+    for path in read_depth_inputs_candidates:
+        if path and os.path.isfile(path):
+            read_depth_inputs.append(path)
+    sample_names = []
+    for run_sample in sample_list:
+        sample_names.append(run_sample.name)
     read_depth_metadata = {
         "per_base_coverage": needs_per_base_coverage,
-        "samples": [sample.name for sample in sample_list],
+        "samples": sample_names,
     }
     expected_outputs = [unified_raw_depth, summary_log]
     if needs_per_base_coverage:
-        expected_outputs.append(per_base_coverage_file)
+        expected_outputs.append(autosomal_coverage_file)
     read_depth_current = stage_manifest_matches(
         analysis_dict["output_dir"],
         "read_depth",
@@ -120,20 +265,18 @@ def extract_read_depth(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
     if (
         analysis_dict.get("force", False)
         or not read_depth_current
-        or not _read_depth_outputs_valid(
+        or not read_depth_outputs_valid(
             unified_raw_depth,
             summary_log,
             sample_list,
-            required_per_base_file,
+            required_autosomal_file,
         )
     ):
         msg = f' INFO: Extracting coverage for {analysis_dict["output_name"]}'
         logging.info(msg)
         if not needs_per_base_coverage:
-            logging.info(
-                " INFO: Per-base coverage disabled because single-exon CNV "
-                "analysis is not enabled"
-            )
+            msg = " INFO: Per-base coverage disabled (no single exon CNV analysis done)"
+            logging.info(msg)
 
         stage_dir = tempfile.mkdtemp(
             prefix=".targetdepth-",
@@ -142,10 +285,13 @@ def extract_read_depth(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
         targetdepth_log = str(
             Path(analysis_dict["output_dir"]) / "targetdepth.console.log"
         )
+        # TargetDepth names samples after the BAM files: run it on symlinks
+        # named "<sample name>.bam" so its columns match GRAPES2 sample names.
+        bam_links = link_bams_by_sample_name(sample_list)
         cmd = [
             ngs_utils_dict["targetdepth"],
             "-i",
-            analysis_dict["bam_dir"],
+            bam_links,
             "-o",
             stage_dir,
             "-n",
@@ -159,69 +305,63 @@ def extract_read_depth(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
             "-c",
         ]
         if needs_per_base_coverage:
-            cmd.append("-d")
-        logging.info(f" INFO: TargetDepth command: {shlex.join(cmd)}")
+            cmd.append("-a")
+        command_text = shlex.join(cmd)
+        msg = f" INFO: TargetDepth command: {command_text}"
+        logging.info(msg)
 
-        try:
-            with open(targetdepth_log, "wb") as log_handle:
-                completed = subprocess.run(
-                    cmd,
-                    stdout=log_handle,
-                    stderr=subprocess.STDOUT,
-                )
-            staged_unified_depth = str(Path(stage_dir) / unified_depth_name)
-            staged_summary_log = str(Path(stage_dir) / summary_log_name)
-            staged_per_base = (
-                str(Path(stage_dir) / per_base_coverage_name)
-                if needs_per_base_coverage
-                else None
+        with open(targetdepth_log, "wb") as log_handle:
+            completed = subprocess.run(
+                cmd,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
             )
-            if completed.returncode != 0 or not _read_depth_outputs_valid(
-                staged_unified_depth,
-                staged_summary_log,
-                sample_list,
-                staged_per_base,
-            ):
-                raise RuntimeError(
-                    "TargetDepth failed or produced invalid outputs; console output "
-                    f"is available at {targetdepth_log}"
-                )
-
-            for staged_file in Path(stage_dir).iterdir():
-                if staged_file.is_file():
-                    os.replace(
-                        str(staged_file),
-                        str(Path(analysis_dict["output_dir"]) / staged_file.name),
-                    )
-        finally:
+        staged_unified_depth = str(Path(stage_dir) / unified_depth_name)
+        staged_summary_log = str(Path(stage_dir) / summary_log_name)
+        if needs_per_base_coverage:
+            staged_autosomal = str(Path(stage_dir) / autosomal_coverage_name)
+        else:
+            staged_autosomal = None
+        if completed.returncode == 0 and needs_per_base_coverage:
+            write_autosomal_coverage_table(stage_dir, staged_autosomal)
+        outputs_valid = completed.returncode == 0 and read_depth_outputs_valid(
+            staged_unified_depth,
+            staged_summary_log,
+            sample_list,
+            staged_autosomal,
+        )
+        if not outputs_valid:
+            # Staging folders are removed before stopping, as after a success
             shutil.rmtree(stage_dir, ignore_errors=True)
+            shutil.rmtree(bam_links, ignore_errors=True)
+            raise RuntimeError(
+                "TargetDepth failed or produced invalid outputs; console output "
+                f"is available at {targetdepth_log}"
+            )
+
+        for staged_file in Path(stage_dir).iterdir():
+            if staged_file.is_file():
+                os.replace(
+                    str(staged_file),
+                    str(Path(analysis_dict["output_dir"]) / staged_file.name),
+                )
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        shutil.rmtree(bam_links, ignore_errors=True)
     else:
-        logging.info(" INFO: Reusing validated TargetDepth outputs")
+        msg = " INFO: Reusing validated TargetDepth outputs"
+        logging.info(msg)
 
-    if needs_per_base_coverage and os.path.isfile(per_base_coverage_file):
-        if not check_first_line(per_base_coverage_file):
-            with atomic_output_path(per_base_coverage_file) as temporary_path:
-                with open(temporary_path, "w", encoding="utf-8") as output_handle:
-                    with open(
-                        per_base_coverage_file, "r", encoding="utf-8"
-                    ) as input_handle:
-                        for line in input_handle:
-                            if line.startswith("chr\tstart"):
-                                output_handle.write("#" + line)
-                            else:
-                                output_handle.write(line)
-
-    if not _read_depth_outputs_valid(
+    if not read_depth_outputs_valid(
         unified_raw_depth,
         summary_log,
         sample_list,
-        required_per_base_file,
+        required_autosomal_file,
     ):
         raise RuntimeError("TargetDepth outputs failed final validation")
 
     stage_outputs = [unified_raw_depth, summary_log]
     if needs_per_base_coverage:
-        stage_outputs.append(per_base_coverage_file)
+        stage_outputs.append(autosomal_coverage_file)
     update_stage_manifest(
         analysis_dict["output_dir"],
         "read_depth",
@@ -233,7 +373,9 @@ def extract_read_depth(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
     with open(summary_log) as f:
         header_line = f.readline().rstrip("\n")
         header_cols = header_line.split("\t")
-        header_idx = {name: idx for idx, name in enumerate(header_cols)}
+        header_idx = {}
+        for idx, name in enumerate(header_cols):
+            header_idx[name] = idx
 
         for line in f:
             line = line.rstrip("\n")
@@ -252,135 +394,12 @@ def extract_read_depth(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
                 mean_coverage = float(tmp[header_idx["MEAN_COVERAGE"]])
                 mean_coverage_X = float(tmp[header_idx["MEAN_COVERAGE_X"]])
 
-                # Sex inference from chrX/autosomal depth ratio:
-                # female ~1.0, male ~0.5
-                gender = "Undefined"
-                x_ratio = round(mean_coverage_X / mean_coverage, 3) if mean_coverage > 0 else 0
-                if x_ratio >= 0.75:
-                    gender = "Female"
-                elif x_ratio > 0 and x_ratio <= 0.65:
-                    gender = "Male"
-
                 sample.add("enrichment", enrichment)
                 sample.add("ontarget_reads", ontarget_reads)
                 sample.add("mean_coverage", mean_coverage)
                 sample.add("mean_coverage_X", mean_coverage_X)
-                sample.add("gender", gender)
-                msg = f" INFO: {sample.name}\tGender_ratio_X:{x_ratio}\tGender:{gender}"
-                logging.info(msg)
+
+    # Sex / sex-chromosome complement from on- and off-target coverage
+    sample_list = infer_sample_sexes(sample_list, analysis_dict)
 
     return sample_list, analysis_dict
-
-
-def unify_read_depths(sample_list, analysis_dict):
-    """ """
-    df_list = []
-    df_ready_bed = pd.read_csv(
-        analysis_dict["ready_bed"],
-        header=0,
-        sep="\t",
-        names=["chr", "start", "end", "region", "gc", "map"],
-    )
-
-    for sample in sample_list:
-        df = pd.read_csv(
-            sample.region_coverage,
-            compression="gzip",
-            header=0,
-            sep="\t",
-            names=["chr", "start", "end", "region", sample.name],
-        )
-        df["gc"] = df_ready_bed["gc"]
-        df["map"] = df_ready_bed["map"]
-        df = df[["chr", "start", "end", "region", "gc", "map", sample.name]]
-        df_list.append(df)
-
-    merge = partial(
-        pd.merge, on=["chr", "start", "end", "region", "gc", "map"], how="outer"
-    )
-    merged_df = reduce(merge, df_list)
-    merged_df = merged_df[(df["end"] - df["start"]) > 10]
-    unified_depth_name = ("{}.region.read.depth.bed").format(
-        analysis_dict["output_name"]
-    )
-    unified_raw_depth = str(Path(analysis_dict["output_dir"]) / unified_depth_name)
-    merged_df.to_csv(unified_raw_depth, sep="\t", index=False)
-
-    analysis_dict["unified_raw_depth"] = unified_raw_depth
-    return analysis_dict
-
-
-def extract_read_depth_exome(sample_list, analysis_dict, ngs_utils_dict, ann_dict):
-    """ """
-
-    analysis_dict = annotate_gc(analysis_dict)
-
-    analysis_dict = annotate_mappability(analysis_dict, ann_dict)
-
-    all_coverage_files = []
-    for sample in sample_list:
-
-        # Mosdepth output files
-        mosdepth_summary_name = ("{}{}").format(sample.name, ".mosdepth.summary.txt")
-        mosdepth_region_name = ("{}{}").format(sample.name, ".regions.bed.gz")
-        mosdepth_per_base_name = ("{}{}").format(sample.name, ".per-base.bed.gz")
-
-        # ROI mean coverage
-        sample_region_file = Path(sample.sample_folder) / mosdepth_region_name
-
-        # Per base coverage
-        sample_per_base_file = Path(sample.sample_folder) / mosdepth_per_base_name
-
-        sample.add("region_coverage", sample_region_file)
-        sample.add("base_coverage", sample_per_base_file)
-
-        mosdepth_output = str(Path(sample.sample_folder) / sample.name)
-
-        cmd = ("{} --fast-mode --by {} {} {}").format(
-            ngs_utils_dict["mosdepth"],
-            analysis_dict["ready_bed"],
-            mosdepth_output,
-            sample.bam,
-        )
-
-        if not os.path.isfile(sample_per_base_file):
-            msg = f" INFO: Extracting coverage from sample {sample.name}"
-            logging.info(msg)
-            p1 = subprocess.run(
-                cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            output = p1.stdout.decode("UTF-8")
-            error = p1.stderr.decode("UTF-8")
-            total_reads = ""
-            if not error:
-                msg = " INFO: Coverage extraction ended successfully"
-                logging.info(msg)
-            else:
-                if re.search("error", error):
-                    msg = f" INFO: {error.strip()}"
-                    logging.error(msg)
-                    msg = " INFO: Could not extract coverage"
-                    logging.error(msg)
-                else:
-                    tmp = error.split("\n")
-                    for line in tmp:
-                        if line.startswith("Read"):
-                            m = re.search(r"\d+", line)
-                            total_reads = m.group()
-        else:
-            msg = (" INFO: Skipping coverage extraction from sample {}").format(
-                sample.name
-            )
-            logging.info(msg)
-
-    analysis_dict = unify_read_depths(sample_list, analysis_dict)
-    return sample_list, analysis_dict
-
-
-def check_first_line(filename):
-    with open(filename, 'r') as file:
-        first_line = file.readline().strip()  # Reads the first line and removes any leading/trailing whitespace
-        if first_line.startswith("#"):  # Checks if the first line starts with "#"
-            return True
-        else:
-            return False

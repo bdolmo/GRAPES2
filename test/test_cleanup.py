@@ -7,6 +7,12 @@ from modules.utils import remove_tmp_files
 
 class IntermediateCleanupTestCase(unittest.TestCase):
     def test_removes_intermediates_and_preserves_final_outputs(self):
+        """
+        Verify removes intermediates and preserves final outputs.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
         intermediate_names = [
             "sample.bam_counts.bed",
             "sample.bam_isizes.bed",
@@ -16,12 +22,14 @@ class IntermediateCleanupTestCase(unittest.TestCase):
             "cohort.normalized.depth.bed",
             "cohort.normalized.per.base.bed",
             "cohort.ratios.bed",
+            "sample.pca.depth.bed",
         ]
         final_names = [
             "cohort.all.calls.bed",
             "cohort.grapes.log",
             "sample.GRAPES2.bed",
             "summary_metrics.log",
+            "cohort.pca.qc.json",
         ]
 
         with tempfile.TemporaryDirectory() as output_dir:
@@ -50,6 +58,34 @@ class IntermediateCleanupTestCase(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(output_dir, filename)))
             self.assertTrue(os.path.isfile(sample_vcf))
             self.assertTrue(os.path.isfile(sample_json))
+
+    def test_sample_working_files_are_removed_in_both_layouts(self):
+        """
+        Verify sample working files are removed in both layouts.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "s", "tmp"))
+            final = ["s.ratios.bed", "s.GRAPES2.vcf", "s.GRAPES2.bed", "s.GRAPES2.cnv.bed"]
+            for name in final + ["s.segment.bed", "tmp/s.calls.bed", "tmp/s.ratios.noheader.bed"]:
+                open(os.path.join(out, "s", name), "w").write("x")
+            remove_tmp_files(out, sample_names=["s"])
+            self.assertEqual(sorted(os.listdir(os.path.join(out, "s"))), sorted(final))
+
+    def test_unknown_file_in_tmp_is_kept(self):
+        """
+        Verify unknown file in tmp is kept.
+
+        :returns: None; failed expectations raise an assertion error.
+        :rtype: None
+        """
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "s", "tmp"))
+            open(os.path.join(out, "s", "tmp", "mine.txt"), "w").write("x")
+            remove_tmp_files(out, sample_names=["s"])
+            self.assertTrue(os.path.isfile(os.path.join(out, "s", "tmp", "mine.txt")))
 
 
 if __name__ == "__main__":

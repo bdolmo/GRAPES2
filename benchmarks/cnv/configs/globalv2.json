@@ -1,0 +1,12 @@
+{
+  "title": "AGILENT_GLOBAL_V2",
+  "run_json": "/media/bdelolmo/Lexar/Exomes_UDMMP/AGILENT_GLOBAL_V2_BAMS/run_RUN20261120NextSeq.json",
+  "bam_dir": "/media/bdelolmo/Lexar/Exomes_UDMMP/AGILENT_GLOBAL_V2_BAMS/originals",
+  "server": "http://172.16.83.24:8001",
+  "bed": "/media/bdelolmo/Lexar/Exomes_UDMMP/AGILENT_GLOBAL_V2_BAMS/AGILENT_GLOBAL_V2.bed",
+  "fasta": "/home/bdelolmo/REF_DIR/hg19/ucsc.hg19.fasta",
+  "genome": "hg19",
+  "snv_cache": "/media/bdelolmo/Lexar/Exomes_UDMMP/AGILENT_GLOBAL_V2_BAMS/vcfs",
+  "events_per_sample": 8,
+  "methods": {"gc": {"args": [], "mode": "cohort"}}
+}

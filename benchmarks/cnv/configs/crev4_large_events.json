@@ -1,0 +1,16 @@
+{
+  "title": "CREv4 exome (on-target only), large and low-mappability events",
+  "run_id": "CREV4",
+  "bam_dir": "/media/bdelolmo/Lexar/Exomes_UDMMP/BAMS",
+  "bed": "/media/bdelolmo/Lexar/Exomes_UDMMP/BAMS_QC_INICIAL_CREV4/S34226467_Covered.bed",
+  "fasta": "/home/bdelolmo/REF_DIR/hg19/ucsc.hg19.fasta",
+  "genome": "hg19",
+  "snv_cache": "/media/bdelolmo/Lexar/Exomes_UDMMP/CREV4_benchmarks/snvs",
+  "sample_groups": "crev4_sample_groups.tsv",
+  "grapes_args": "",
+  "events_per_sample": 130,
+  "size_weights": "1 exon=20,2 exons=15,3-5 exons=15,6-10 exons=15,whole gene=10,large 1-10 Mb=6,11-50 targets=20,51-100 targets=12,arm 10-50 Mb=2,low mappability edge=15",
+  "threads": 4,
+  "jobs": 2,
+  "bamulator_threads": 2
+}
