@@ -145,15 +145,18 @@ class PersistenceTests(unittest.TestCase):
         transitions, start_prob = preset_transitions("standard", None)
         np.testing.assert_array_equal(transitions, normalized_rows(TRANSITION_WEIGHTS))
 
-    def test_half_gives_the_same_matrix(self):
+    def test_default_persistence_is_in_the_matrix(self):
         """
-        Verify that a persistence of 0.5, the value in TRANSITION_WEIGHTS, changes nothing.
+        Verify that gain and loss states of TRANSITION_WEIGHTS stay with 0.95, so a
+        persistence of 0.95 changes nothing.
 
         :returns: None; failed expectations raise an assertion error.
         :rtype: None
         """
         standard = normalized_rows(TRANSITION_WEIGHTS)
-        np.testing.assert_allclose(persistent_transitions(standard, 0.5), standard)
+        for state in (0, 1, 3, 4):
+            self.assertAlmostEqual(standard[state, state], 0.95)
+        np.testing.assert_allclose(persistent_transitions(standard, 0.95), standard)
 
     def test_rows_and_proportions(self):
         """
@@ -230,14 +233,15 @@ class OutlierEmissionTests(unittest.TestCase):
 
 
 class LongDeletionTests(unittest.TestCase):
-    def test_default_splits_at_the_outlier(self):
+    def test_persistence_of_1_2_1_splits_at_the_outlier(self):
         """
-        Verify the current behaviour: one discordant target splits the deletion.
+        Verify the behaviour up to 1.2.1 (persistence 0.5): one discordant target
+        splits the deletion.
 
         :returns: None; failed expectations raise an assertion error.
         :rtype: None
         """
-        states = decode_deletion(None, 0.0)
+        states = decode_deletion(0.5, 0.0)
         self.assertEqual(deletion_pieces(states), 2)
         self.assertEqual(states[OUTLIER_INDEX], "2")
 

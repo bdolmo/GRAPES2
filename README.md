@@ -356,9 +356,14 @@ the noise of the sample. All files are listed in [Output](#output).
    the expected copy number of each region (sex chromosomes, PARs).
 5. **Segmentation.** An HMM with five copy-number states (CN0-CN4) and
    negative-binomial emissions finds the multi-target CNVs (Viterbi path), and
-   gives each target the probability of each state.
-6. **Single exons.** Each target is also tested alone against its own
-   references, because the HMM smooths lone targets back to normal.
+   gives each target the probability of each state. A gain or loss state
+   continues at the next target with probability 0.95 (0.5 up to 1.2.1), so a
+   single discordant target does not split a long CNV.
+6. **Single exons.** On panels up to `--single_exon_cnv_target_limit` (10,000)
+   targets, each target is also tested alone against its own references,
+   because the HMM smooths lone targets back to normal. Exomes get no
+   single-exon calls unless `--single_exon_cnv` is given: there they are
+   mostly false positives.
 7. **Breakpoints** (`--breakpoint`). We have developed a specialized tool,
    GRAPES-SV2, to collect split reads, soft clips, indels and discordant pairs,
    assemble them with fermi-lite, align the contigs over the junction and
@@ -617,7 +622,7 @@ or atypical sex, or missing off-target references; `PASS` otherwise.
 | `--max_target_cv` | 0.25 | remove targets noisier than this across references |
 | `--min_gc` / `--max_gc` | off | GC bounds for final calls |
 | `--skip_single_exon_cnv` | | no single-exon calls |
-| `--single_exon_cnv` | | per-base confirmation at any panel size (by default only up to `--single_exon_cnv_target_limit`, 10,000 targets) |
+| `--single_exon_cnv` | | single-exon calls with per-base confirmation at any panel size, exomes included (by default only up to `--single_exon_cnv_target_limit`, 10,000 targets) |
 | `--snv_vcf` | | germline VCF for the SNV check |
 | `--breakpoint` | off | SV breakpoint calling |
 | `--sv_min_support` / `--sv_min_mapq` / `--sv_min_clip` | 3 / 20 / 15 | |
@@ -634,6 +639,8 @@ or atypical sex, or missing off-target references; `PASS` otherwise.
 |---|---|---|
 | `--segmentation` | `hmm` | `multiscale`: each copy number has focal, regional and broad states (expected 2, 20 and 500 targets), so large events stay in one piece |
 | `--hmm_transitions` | `standard` | `conservative`: the normal state stays with probability 0.99 instead of 0.908. Every row of both matrices sums to 1 |
+| `--hmm_cnv_persistence` | 0.95 | probability that a gain or loss state continues at the next target |
+| `--hmm_outlier_weight` | 0 | weight of an outlier component in the emissions, so one discordant target cannot split a CNV (e.g. 0.01; costs short events) |
 | `--min_hmm_mappability` | 0 | leave targets below this mappability (%) out of the HMM, so a CNV continues across segmental duplications |
 | `--experimental_pca` | off | PCA denoising instead of GC correction; see [PCA](#experimental-pca-denoising) |
 | `--sv_remapper` | `jump` | `chain`: when an SV contig chains into three pieces or more, also align it through one window per piece. For short inversions and other contigs with two junctions; simple SVs are called as with `jump` |
@@ -709,7 +716,8 @@ than `--min_reference_samples` + 1 samples skip it with a warning.
   references: per-base log2 past the cutoffs, |per-base z| ≥ 2.5, and the
   references agree at exon level (spread of their per-exon medians ≤ 0.25).
   Panels up to `--single_exon_cnv_target_limit` (10,000) targets get it by
-  default; exomes and panel-only references get the target-level calls. Only
+  default; panel-only references get the target-level calls, and exomes no
+  single-exon calls. Only
   the targets around each sample's candidates are read again, base by base.
 - INFO: `TARGET_Z`, `TARGET_SD`, `TARGET_REFS`, `CN_POSTERIOR`, `RECURRENCE`,
   `SE_SCORE`. The JSON field `single_exon_trace` counts targets per stage.

@@ -18,12 +18,17 @@ from modules.ratio import WINDOW_PREFIX, sample_reference_matrix, sample_referen
 # through the neutral state. States 0 and 1 cannot, because in haploid
 # regions they are CN0 and CN4. Each row is scaled to sum to 1
 # (normalized_rows), which keeps the odds between transitions of a row.
+# Gain and loss states stay with 0.95 (an expected event length of 20
+# targets). Up to 1.2.1 they stayed with 0.5 (2 targets), and a single target
+# leaning towards the neutral state split long CNVs into pieces; on 20
+# exomes 0.95 kept them whole and lost almost no call confirmed in a second
+# GIAB replicate (0.99 lost more).
 TRANSITION_WEIGHTS = np.array([
-    [0.5, 0.0, 0.5, 0.0, 0.0],
-    [0.0, 0.5, 0.5, 0.0, 0.0],
+    [0.95, 0.0, 0.05, 0.0, 0.0],
+    [0.0, 0.95, 0.05, 0.0, 0.0],
     [0.025, 0.025, 0.99, 0.025, 0.025],
-    [0.0, 0.0, 0.45, 0.5, 0.05],
-    [0.0, 0.0, 0.45, 0.05, 0.5],
+    [0.0, 0.0, 0.045, 0.95, 0.005],
+    [0.0, 0.0, 0.045, 0.005, 0.95],
 ])
 # State probabilities at the first target, scaled to sum to 1
 START_WEIGHTS = np.array([0.025, 0.025, 0.99, 0.025, 0.025])
@@ -50,9 +55,8 @@ DEFAULT_TRANSITION_PRESET = "standard"
 CONSERVATIVE_NEUTRAL_ROW = np.array([0.0025, 0.0025, 0.99, 0.0025, 0.0025])
 
 # --hmm_cnv_persistence (experimental): probability that a gain or loss state
-# stays at the next target. TRANSITION_WEIGHTS uses 0.5, an expected event
-# length of 1 / (1 - 0.5) = 2 targets, so a single target that leans towards
-# the neutral state can split a long CNV in two. None keeps TRANSITION_WEIGHTS.
+# stays at the next target, instead of the 0.95 of TRANSITION_WEIGHTS. The
+# expected event length is 1 / (1 - p) targets. None keeps TRANSITION_WEIGHTS.
 DEFAULT_CNV_PERSISTENCE = None
 
 # --hmm_outlier_weight (experimental): weight w of an outlier component mixed

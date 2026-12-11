@@ -719,8 +719,8 @@ def parse_arguments():
         default=None,
         help=(
             "EXPERIMENTAL: probability that a gain or loss HMM state stays at the "
-            "next target, between 0 and 1 (default: 0.5, from the transition matrix). "
-            "Higher values keep long CNVs in one piece"
+            "next target, between 0 and 1 (default: 0.95, from the transition matrix; "
+            "1.2.1 used 0.5). Higher values keep long CNVs in one piece"
         ),
         dest="hmm_cnv_persistence",
     )

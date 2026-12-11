@@ -34,7 +34,7 @@ DEFAULT_SEGMENTATION = "hmm"
 # Name of each HMM in the segmentation stage record; a new name makes earlier
 # segments be computed again
 HMM_MODELS = {
-    "hmm": "hmm_normalized_transitions_v1",
+    "hmm": "hmm_persistent_transitions_v2",
     "multiscale": "multiscale_hmm_v1",
 }
 
