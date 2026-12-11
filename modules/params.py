@@ -3,6 +3,7 @@ import os
 import re
 from collections import defaultdict
 from datetime import datetime
+from operator import itemgetter
 from pathlib import Path
 
 import pysam
@@ -346,10 +347,142 @@ def split_large_exons(input_bed, output_bed):
     replace_if_changed(tmp_bed, output_bed)
 
 
+def read_targets(input_bed):
+    """
+    Targets of a BED file as (chrom, start, end, name) tuples, in file order.
+
+    Blank, comment and UCSC browser/track lines are skipped. Names are cleaned
+    with ``clean_target_name``; a BED with 3 columns gets ``chrom:start-end``.
+
+    :param input_bed: Path to the BED intervals used by this operation.
+    :type input_bed: str or pathlib.Path
+
+    :returns: Targets of the BED file, in file order.
+    :rtype: list[tuple[str, int, int, str]]
+    """
+    targets = []
+    with open(input_bed, "r") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            if line.startswith(("#", "track", "browser")):
+                continue
+            fields = line.strip().split("\t")
+            chrom = fields[0]
+            start = int(fields[1])
+            end = int(fields[2])
+            if len(fields) > 3:
+                name = clean_target_name(fields[3])
+            else:
+                name = f"{chrom}:{start}-{end}"
+            targets.append((chrom, start, end, name))
+    return targets
+
+
+def targets_by_chromosome(targets):
+    """
+    Targets grouped by chromosome, each group sorted by start and end.
+
+    Chromosomes keep the order in which they first appear in the BED.
+
+    :param targets: Targets as (chrom, start, end, name) tuples.
+    :type targets: list[tuple[str, int, int, str]]
+
+    :returns: Chromosome names in BED order, and the sorted targets of each one.
+    :rtype: tuple[list[str], dict[str, list[tuple[str, int, int, str]]]]
+    """
+    chromosome_order = []
+    grouped = {}
+    for target in targets:
+        chrom = target[0]
+        if chrom not in grouped:
+            chromosome_order.append(chrom)
+            grouped[chrom] = []
+        grouped[chrom].append(target)
+    for chrom in chromosome_order:
+        # Stable sort: identical intervals keep their BED order
+        grouped[chrom].sort(key=itemgetter(1, 2))
+    chromosome_groups = (chromosome_order, grouped)
+    return chromosome_groups
+
+
+def count_overlapping_targets(targets):
+    """
+    Number of targets that overlap an earlier target of the same chromosome.
+
+    Book-ended targets (one ends where the next starts) do not overlap.
+
+    :param targets: Targets as (chrom, start, end, name) tuples.
+    :type targets: list[tuple[str, int, int, str]]
+
+    :returns: Number of duplicated or overlapping targets.
+    :rtype: int
+    """
+    chromosome_order, grouped = targets_by_chromosome(targets)
+    overlapping = 0
+    for chrom in chromosome_order:
+        current_end = None
+        for target in grouped[chrom]:
+            start = target[1]
+            end = target[2]
+            if current_end is None:
+                current_end = end
+                continue
+            if start < current_end:
+                overlapping += 1
+            if end > current_end:
+                current_end = end
+    return overlapping
+
+
+def collapse_overlapping_targets(targets):
+    """
+    Targets with duplicated and overlapping intervals merged into one.
+
+    A merged target spans all the intervals it replaces and keeps the name of
+    the first one (lowest start; for identical intervals, the first in the
+    BED). Targets come out sorted within each chromosome, with chromosomes in
+    BED order.
+
+    The same exon listed twice (e.g. once per transcript, or once as ROI)
+    would otherwise give two rows with the same coordinates: their depth is
+    counted twice and reference panels cannot match targets one to one.
+
+    :param targets: Targets as (chrom, start, end, name) tuples.
+    :type targets: list[tuple[str, int, int, str]]
+
+    :returns: Targets without duplicated or overlapping intervals.
+    :rtype: list[tuple[str, int, int, str]]
+    """
+    chromosome_order, grouped = targets_by_chromosome(targets)
+    collapsed = []
+    for chrom in chromosome_order:
+        current = None
+        for target in grouped[chrom]:
+            if current is None:
+                current = list(target)
+                continue
+            start = target[1]
+            end = target[2]
+            if start < current[2]:
+                if end > current[2]:
+                    current[2] = end
+                continue
+            collapsed.append(tuple(current))
+            current = list(target)
+        if current is not None:
+            collapsed.append(tuple(current))
+    return collapsed
+
+
 def write_split_targets(input_bed, output_bed):
     """
     Write the targets as 4 clean columns: targets under 10 bp are widened to 25 bp
     and targets over 250 bp are split into pieces of at least 50 bp.
+
+    Duplicated and overlapping targets are first merged
+    (``collapse_overlapping_targets``). A BED without them is written in its
+    own order, so its split BED, and the panels built from it, do not change.
 
     :param input_bed: Path to the BED intervals used by this operation.
     :type input_bed: str or pathlib.Path
@@ -359,23 +492,19 @@ def write_split_targets(input_bed, output_bed):
     :returns: None.
     :rtype: None
     """
-    with (
-        open(input_bed, "r") as f,
-        open(output_bed, "w") as o,
-    ):
-        for line in f:
-            # Skip blank, comment and UCSC browser/track header lines
-            if not line.strip() or line.startswith(("#", "track", "browser")):
-                continue
-            # Split the line by tab character
-            tmp = line.strip().split("\t")
-            chrom = tmp[0]
-            start = int(tmp[1])
-            end = int(tmp[2])
-            if len(tmp) > 3:
-                exon = clean_target_name(tmp[3])
-            else:
-                exon = f"{chrom}:{start}-{end}"
+    targets = read_targets(input_bed)
+    overlapping = count_overlapping_targets(targets)
+    if overlapping > 0:
+        targets = collapse_overlapping_targets(targets)
+        n_targets = len(targets)
+        msg = (
+            f" WARNING: {input_bed} has {overlapping} duplicated or overlapping targets;"
+            f" they were merged into the targets they overlap ({n_targets} targets remain)"
+        )
+        logging.warning(msg)
+
+    with open(output_bed, "w") as o:
+        for chrom, start, end, exon in targets:
             # Always write 4 clean columns (also for unchanged targets)
             line = f"{chrom}\t{start}\t{end}\t{exon}\n"
             size = end - start

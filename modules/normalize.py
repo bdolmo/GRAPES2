@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from natsort import index_natsorted, order_by_index
 
+from modules.exon_length import correct_exon_length_bias
 from modules.noise_filter import DEFAULT_MAX_CV, drop_noisy_rows
 from modules.ploidy import PLOIDY_METHOD
 from modules.ratio import sample_reference_sex
@@ -51,6 +52,26 @@ def normalization_method(analysis_dict):
         return LIBRARY_NORMALIZATION_METHOD
     else:
         return NORMALIZATION_METHOD
+
+
+def exon_length_correction_enabled(analysis_dict):
+    """
+    Whether target depth gets the exon length correction (modules.exon_length).
+
+    It is off with --no_exon_length_correction and in experimental PCA mode,
+    whose library-only depths keep every bias for the PCA to remove.
+
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata.
+    :type analysis_dict: dict
+
+    :returns: True when the correction is applied.
+    :rtype: bool
+    """
+    if not analysis_dict.get("exon_length_correction", True):
+        return False
+    if analysis_dict.get("experimental_pca", False):
+        return False
+    return True
 
 
 def launch_normalization(sample_list, analysis_dict, ann_dict):
@@ -129,6 +150,7 @@ def launch_normalization(sample_list, analysis_dict, ann_dict):
         "samples": sample_names,
         "reference_panel": analysis_dict.get("reference_panel"),
         "panel_target_filter": bool(analysis_dict.get("panel_target_filter", True)),
+        "exon_length_correction": exon_length_correction_enabled(analysis_dict),
     }
     normalization_current = stage_manifest_matches(
         analysis_dict["output_dir"],
@@ -186,6 +208,9 @@ def launch_normalization(sample_list, analysis_dict, ann_dict):
 
     df.attrs["genome_version"] = analysis_dict.get("genome_version", "hg19")
     if not normalized_depth_valid:
+        # Before the noise filter: the bias inflates the CV of long-exon targets
+        if exon_length_correction_enabled(analysis_dict):
+            df = correct_exon_length_bias(df)
         df, noisy_targets = drop_noisy_rows(
             df, pool_sexes(sample_list, analysis_dict),
             max_cv=analysis_dict.get("max_target_cv", DEFAULT_MAX_CV), label="targets",

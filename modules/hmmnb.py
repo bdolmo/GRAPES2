@@ -49,6 +49,17 @@ TRANSITION_PRESETS = ("standard", "conservative")
 DEFAULT_TRANSITION_PRESET = "standard"
 CONSERVATIVE_NEUTRAL_ROW = np.array([0.0025, 0.0025, 0.99, 0.0025, 0.0025])
 
+# --hmm_cnv_persistence (experimental): probability that a gain or loss state
+# stays at the next target. TRANSITION_WEIGHTS uses 0.5, an expected event
+# length of 1 / (1 - 0.5) = 2 targets, so a single target that leans towards
+# the neutral state can split a long CNV in two. None keeps TRANSITION_WEIGHTS.
+DEFAULT_CNV_PERSISTENCE = None
+
+# --hmm_outlier_weight (experimental): weight w of an outlier component mixed
+# into every state's emission. One discordant target then costs a state at
+# most log(1 / w) nats against the best state (4.6 for w = 0.01). 0 is off.
+DEFAULT_OUTLIER_WEIGHT = 0.0
+
 
 def normalized_rows(weights):
     """
@@ -394,24 +405,112 @@ def estimate_global_dispersion_MLE(obs_dict, sample, chr, scale_factor=100, epsi
 # CustomHMM class (Frequentist Hierarchical Approach)
 ########################################################################
 
-def preset_transitions(preset):
+def persistent_transitions(transitions, persistence):
+    """
+    Transitions where every gain and loss state stays with ``persistence``.
+
+    When such a state leaves, it goes where it went before (the neutral
+    state, or the other gain state for graded gains) in the same proportions.
+    The neutral row is not changed, so the cost of starting an event is the
+    same; only events, once started, last longer.
+
+    :param transitions: State transition probabilities, with source states in rows; each
+        row sums to 1.
+    :type transitions: numpy.ndarray
+    :param persistence: Probability that a gain or loss state stays at the next target,
+        between 0 and 1.
+    :type persistence: float
+
+    :returns: A new transition matrix; each row still sums to 1.
+    :rtype: numpy.ndarray
+    :raises ValueError: ``persistence`` is not between 0 and 1.
+    """
+    if persistence <= 0:
+        raise ValueError(f"HMM CNV persistence must be between 0 and 1, not {persistence}")
+    if persistence >= 1:
+        raise ValueError(f"HMM CNV persistence must be between 0 and 1, not {persistence}")
+
+    new_transitions = np.array(transitions, dtype=float)
+    n_states = len(new_transitions)
+    for state in range(n_states):
+        if state == NEUTRAL_STATE:
+            continue
+        leaving_weights = np.array(new_transitions[state], dtype=float)
+        leaving_weights[state] = 0.0
+        leaving_total = leaving_weights.sum()
+        new_row = (1.0 - persistence) * leaving_weights / leaving_total
+        new_row[state] = persistence
+        new_transitions[state] = new_row
+    return new_transitions
+
+
+def preset_transitions(preset, persistence=DEFAULT_CNV_PERSISTENCE):
     """
     (transitions, start probabilities) of a TRANSITION_PRESETS entry.
 
     :param preset: Named segmentation mode or transition preset.
     :type preset: str
+    :param persistence: Probability that a gain or loss state stays at the next target
+        (see persistent_transitions). Defaults to ``None``: the persistence of
+        TRANSITION_WEIGHTS.
+    :type persistence: float or None
 
     :returns: (transitions, start probabilities) of a TRANSITION_PRESETS entry.
-    :rtype: tuple[float, float]
+    :rtype: tuple[numpy.ndarray, numpy.ndarray]
     :raises ValueError: Unknown HMM transition preset: ``preset``.
     """
     if preset == "standard":
-        return normalized_rows(TRANSITION_WEIGHTS), normalized_rows(START_WEIGHTS)
-    if preset == "conservative":
+        transitions = normalized_rows(TRANSITION_WEIGHTS)
+    elif preset == "conservative":
         transitions = normalized_rows(TRANSITION_WEIGHTS)
         transitions[NEUTRAL_STATE] = CONSERVATIVE_NEUTRAL_ROW
-        return transitions, normalized_rows(START_WEIGHTS)
-    raise ValueError(f"Unknown HMM transition preset: {preset}")
+    else:
+        raise ValueError(f"Unknown HMM transition preset: {preset}")
+
+    if persistence is not None:
+        transitions = persistent_transitions(transitions, persistence)
+    start_prob = normalized_rows(START_WEIGHTS)
+    return transitions, start_prob
+
+
+def outlier_robust_emissions(emissions, outlier_weight):
+    """
+    Emissions with an outlier component mixed into every state.
+
+    Each state keeps its own likelihood with weight 1 - w and gets, with
+    weight w, the likelihood of the best state at that target. A target that
+    fits another state much better (an outlier inside a CNV) then costs at
+    most log(1 / w) nats, so it cannot split the event on its own. The best
+    state of every target keeps its likelihood. States that are impossible
+    at a target (-inf, e.g. CN states of an absent chromosome) stay impossible.
+
+    :param emissions: Emission log-likelihoods, one row per target and one column per
+        state.
+    :type emissions: numpy.ndarray
+    :param outlier_weight: Weight w of the outlier component, between 0 and 1; 0 returns
+        the emissions unchanged.
+    :type outlier_weight: float
+
+    :returns: Emission log-likelihoods with the same shape.
+    :rtype: numpy.ndarray
+    :raises ValueError: ``outlier_weight`` is not between 0 and 1.
+    """
+    emissions = np.asarray(emissions, dtype=float)
+    if outlier_weight == 0:
+        return emissions
+    if outlier_weight < 0:
+        raise ValueError(f"HMM outlier weight must be between 0 and 1, not {outlier_weight}")
+    if outlier_weight >= 1:
+        raise ValueError(f"HMM outlier weight must be between 0 and 1, not {outlier_weight}")
+
+    best = np.max(emissions, axis=1, keepdims=True)
+    own_part = np.log(1.0 - outlier_weight) + emissions
+    outlier_part = np.log(outlier_weight) + best
+    robust = np.logaddexp(own_part, outlier_part)
+
+    impossible = ~np.isfinite(emissions)
+    robust[impossible] = emissions[impossible]
+    return robust
 
 
 class CustomHMM:
@@ -431,6 +530,7 @@ class CustomHMM:
         n_components=5,
         transitions=None,
         start_prob=None,
+        outlier_weight=DEFAULT_OUTLIER_WEIGHT,
     ):
         """
         Set up the HMM of one sample on one chromosome and compute its emissions.
@@ -452,11 +552,15 @@ class CustomHMM:
         :param start_prob: Initial-state probabilities in state-index order. Defaults to
             ``None``.
         :type start_prob: numpy.ndarray or None
+        :param outlier_weight: Weight of the outlier component used when decoding (see
+            outlier_robust_emissions). Defaults to ``DEFAULT_OUTLIER_WEIGHT`` (off).
+        :type outlier_weight: float
 
         :returns: None.
         :rtype: None
         """
         self.obs_dict = obs_dict
+        self.outlier_weight = outlier_weight
         self.sample = sample
         self.chr = chr
         self.n_components = n_components
@@ -562,6 +666,18 @@ class CustomHMM:
         emissions[~has_reference] = 0.0
         return emissions
 
+    def decoding_emissions(self):
+        """
+        Emissions used for decoding: those of compute_log_likelihood, with the
+        outlier component when ``outlier_weight`` is set. The emissions written
+        to the segment map file stay without it.
+
+        :returns: Emission log-likelihoods, one row per target and one column per state.
+        :rtype: numpy.ndarray
+        """
+        emissions = outlier_robust_emissions(self.emissions, self.outlier_weight)
+        return emissions
+
     def decoding_arrays(self):
         """
         Emissions (targets x states), transitions and start probabilities used
@@ -572,7 +688,7 @@ class CustomHMM:
             forward, backward and Viterbi. MultiscaleHMM returns them for its expanded states.
         :rtype: tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
         """
-        emissions = np.asarray(self.emissions, dtype=float)
+        emissions = self.decoding_emissions()
         transitions = np.asarray(self.transitions, dtype=float)
         start_prob = np.asarray(self.start_prob, dtype=float)
         return emissions, transitions, start_prob
@@ -804,7 +920,7 @@ class MultiscaleHMM(CustomHMM):
     """
 
     def __init__(self, obs_dict, sample, chr, transitions=None, start_prob=None,
-                 persistences=MULTISCALE_PERSISTENCE):
+                 persistences=MULTISCALE_PERSISTENCE, outlier_weight=DEFAULT_OUTLIER_WEIGHT):
         """
         Set up the base HMM, then its expanded sub-states.
 
@@ -824,11 +940,15 @@ class MultiscaleHMM(CustomHMM):
         :param persistences: Alternative-state self-transition probabilities for the multiscale
             model. Defaults to ``MULTISCALE_PERSISTENCE``.
         :type persistences: sequence[float]
+        :param outlier_weight: Weight of the outlier component used when decoding. Defaults to
+            ``DEFAULT_OUTLIER_WEIGHT`` (off).
+        :type outlier_weight: float
 
         :returns: None.
         :rtype: None
         """
-        super().__init__(obs_dict, sample, chr, transitions=transitions, start_prob=start_prob)
+        super().__init__(obs_dict, sample, chr, transitions=transitions, start_prob=start_prob,
+                         outlier_weight=outlier_weight)
         substate_base, transitions, start = multiscale_model(
             self.transitions, self.start_prob, persistences
         )
@@ -843,7 +963,7 @@ class MultiscaleHMM(CustomHMM):
         :returns: Emissions repeated for every sub-state, and the expanded model.
         :rtype: tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
         """
-        emissions = np.asarray(self.emissions, dtype=float)
+        emissions = self.decoding_emissions()
         return emissions[:, self.substate_base], self.expanded_transitions, self.expanded_start
 
     def posterior_decoding(self):

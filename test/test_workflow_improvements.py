@@ -480,8 +480,15 @@ class AtomicAndSegmentationTestCase(unittest.TestCase):
                 sample_folder=output_dir,
             )
 
+            # One observation per target, as calculate_positional_mean_variance gives them
+            observations = {
+                "chr1": [
+                    {"sample": {"expected_cn": 2.0}},
+                    {"sample": {"expected_cn": 2.0}},
+                ],
+            }
             with patch.object(segment, "CustomHMM", FakeHmm), patch.object(
-                segment, "calculate_positional_mean_variance", return_value={}
+                segment, "calculate_positional_mean_variance", return_value=observations
             ), patch("builtins.print") as mocked_print:
                 segment.custom_hmm_seg([sample], {"output_dir": output_dir})
 
@@ -496,6 +503,19 @@ class AtomicAndSegmentationTestCase(unittest.TestCase):
                 first_map_fields = handle.readline().rstrip("\n").split("\t")
             self.assertEqual(first_map_fields[-2], "2")
             self.assertAlmostEqual(float(first_map_fields[-1]), 0.90)
+
+            # Readable reports in the sample folder: one neutral segment, two targets
+            with open(sample.segments_report, "r", encoding="utf-8") as handle:
+                segment_lines = handle.read().splitlines()
+            self.assertEqual(len(segment_lines), 2)
+            segment_report_fields = segment_lines[1].split("\t")
+            self.assertEqual(segment_report_fields[:9],
+                             ["chr1", "100", "400", "1", "2", "GENE1,GENE2", "2", "2", "NEUTRAL"])
+            self.assertAlmostEqual(float(segment_report_fields[10]), 0.85)
+            with open(sample.targets_report, "r", encoding="utf-8") as handle:
+                target_lines = handle.read().splitlines()
+            self.assertEqual(len(target_lines), 3)
+            self.assertTrue(target_lines[0].startswith("#chr\tstart\tend\ttarget"))
 
             class FailingHmm:
                 def __init__(self, *_args, **_kwargs):

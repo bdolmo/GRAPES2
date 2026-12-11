@@ -569,6 +569,8 @@ In `<output_dir>/<sample>/`:
 | `<sample>.GRAPES2.bed` / `.cnv.bed` | CNV calls with their quality fields |
 | `<sample>.GRAPES2.json` | Sample summary: QC, sex, references, method, calls |
 | `<sample>.ratios.bed` | log2 ratio per target |
+| `<sample>.GRAPES2.segments.bed` | Every HMM segment, neutral ones included: targets, genes, expected and called copy number, median log2 ratio, mean and lowest posterior of the segment's state, and the mean probability of each copy number (`p_cn0`-`p_cn4`) |
+| `<sample>.GRAPES2.targets.bed` | The same per target: genes, GC, mappability, log2 ratio, copy number, posterior, `p_cn0`-`p_cn4` and the `segment_id` of its segment |
 | `<sample>.GRAPES2.single_exon_candidates.tsv` | Every target with some signal, the furthest stage it reached and why it stopped |
 | `<sample>.GRAPES2.breakpoints.vcf` | Breakpoint calls alone (`--breakpoint`) |
 | `<sample>.GRAPES2.breakpoints.evidence.tsv` / `.candidates.tsv` / `.contigs.fa` / `.metrics.json` | Breakpoint reads, candidates, contigs and run counts |

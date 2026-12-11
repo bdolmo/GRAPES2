@@ -28,17 +28,21 @@ def _args(flag, target_count=50000, limit=10000):
 
 
 class SingleExonSettingsTests(unittest.TestCase):
-    def test_large_panel_keeps_target_level_calls(self):
+    def test_exome_has_no_single_exon_calls(self):
         """
-        Verify large panel keeps target level calls.
+        Verify that panels above the target limit (exomes) get no single-exon calls by
+        default, and that --single_exon_cnv still turns them on.
 
         :returns: None; failed expectations raise an assertion error.
         :rtype: None
         """
         args, analysis = _args(None)
-        self.assertEqual(grapes2.apply_single_exon_settings(args, analysis), (True, False))
+        self.assertEqual(grapes2.apply_single_exon_settings(args, analysis), (False, False))
         self.assertFalse(analysis["single_exon_cnv"])
-        self.assertTrue(analysis["single_exon_calling"])
+        self.assertFalse(analysis["single_exon_calling"])
+
+        args, analysis = _args(True)
+        self.assertEqual(grapes2.apply_single_exon_settings(args, analysis), (True, True))
 
     def test_small_panel_adds_per_base(self):
         """

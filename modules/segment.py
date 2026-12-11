@@ -2,11 +2,14 @@
 
 import logging
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 
 # Testing with a negative binomial distribution
 from modules.hmmnb import (
+    DEFAULT_CNV_PERSISTENCE,
+    DEFAULT_OUTLIER_WEIGHT,
     DEFAULT_TRANSITION_PRESET,
     CustomHMM,
     MultiscaleHMM,
@@ -14,6 +17,7 @@ from modules.hmmnb import (
     preset_transitions,
 )
 from modules.ploidy import region_block
+from modules.segment_report import report_target, write_segment_reports
 from modules.utils import (
     atomic_output_path,
     stage_manifest_matches,
@@ -75,9 +79,20 @@ def custom_hmm_seg(sample_list, analysis_dict):
             work_folder(sample) / segment_file_map_name
         )
         sample.add("segment_file_map", segment_file_map)
+
+        # Readable copies of the HMM results, kept in the sample folder
+        segments_report_name = f"{sample.name}.GRAPES2.segments.bed"
+        segments_report = str(Path(sample.sample_folder) / segments_report_name)
+        sample.add("segments_report", segments_report)
+
+        targets_report_name = f"{sample.name}.GRAPES2.targets.bed"
+        targets_report = str(Path(sample.sample_folder) / targets_report_name)
+        sample.add("targets_report", targets_report)
+
         segmentation = analysis_dict.get("segmentation", DEFAULT_SEGMENTATION)
         transition_preset = analysis_dict.get("hmm_transitions", DEFAULT_TRANSITION_PRESET)
         min_mappability = float(analysis_dict.get("min_hmm_mappability", 0.0) or 0.0)
+        hmm_settings = hmm_decoding_settings(analysis_dict)
         segment_metadata = {
             "chromosomes": len(chr_dict),
             # Segments of another HMM are not reused
@@ -88,6 +103,11 @@ def custom_hmm_seg(sample_list, analysis_dict):
             "ploidy_method": "regional_par_v1",
             "genome_version": analysis_dict.get("genome_version", "hg19"),
         }
+        # Only set when not the default, so segments of default runs are reused
+        if hmm_settings["persistence"] is not None:
+            segment_metadata["hmm_cnv_persistence"] = hmm_settings["persistence"]
+        if hmm_settings["outlier_weight"] > 0:
+            segment_metadata["hmm_outlier_weight"] = hmm_settings["outlier_weight"]
         segment_inputs = [sample.ratio_file]
         pca_depth = analysis_dict.get("pca_depth_files", {}).get(sample.name)
         if pca_depth:
@@ -97,6 +117,8 @@ def custom_hmm_seg(sample_list, analysis_dict):
             segment_file,
             segment_file_extended,
             segment_file_map,
+            segments_report,
+            targets_report,
         ]
         segment_outputs_valid = (
             not analysis_dict.get("force", False)
@@ -126,9 +148,16 @@ def custom_hmm_seg(sample_list, analysis_dict):
             atomic_output_path(segment_file) as segment_tmp,
             atomic_output_path(segment_file_extended) as extended_tmp,
             atomic_output_path(segment_file_map) as map_tmp,
+            atomic_output_path(segments_report) as segments_report_tmp,
+            atomic_output_path(targets_report) as targets_report_tmp,
         ):
+            report_paths = {
+                "segments": segments_report_tmp,
+                "targets": targets_report_tmp,
+            }
             write_segments(sample, chr_dict, obs_dict, genome_version, segment_tmp, extended_tmp, map_tmp,
-                           segmentation, transition_preset, min_mappability)
+                           segmentation, transition_preset, min_mappability, hmm_settings,
+                           report_paths)
             if not segment_files_valid(segment_tmp, extended_tmp, map_tmp):
                 raise RuntimeError(f"Segmentation outputs failed validation for {sample.name}")
 
@@ -209,9 +238,37 @@ def targets_for_hmm(targets, observations, min_mappability):
     return kept_targets, kept_observations
 
 
+def hmm_decoding_settings(analysis_dict):
+    """
+    Experimental HMM settings of the run: the persistence of the gain and loss
+    states (--hmm_cnv_persistence) and the outlier weight (--hmm_outlier_weight).
+
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata.
+    :type analysis_dict: dict
+
+    :returns: Dict with "persistence" (float, or None for TRANSITION_WEIGHTS) and
+        "outlier_weight" (float, 0 when off).
+    :rtype: dict
+    """
+    persistence = analysis_dict.get("hmm_cnv_persistence", DEFAULT_CNV_PERSISTENCE)
+    if persistence is not None:
+        persistence = float(persistence)
+
+    outlier_weight = analysis_dict.get("hmm_outlier_weight", DEFAULT_OUTLIER_WEIGHT)
+    if outlier_weight is None:
+        outlier_weight = DEFAULT_OUTLIER_WEIGHT
+    outlier_weight = float(outlier_weight)
+
+    settings = {
+        "persistence": persistence,
+        "outlier_weight": outlier_weight,
+    }
+    return settings
+
+
 def write_segments(sample, chr_dict, obs_dict, genome_version, segment_path, extended_path, map_path,
                    segmentation=DEFAULT_SEGMENTATION, transition_preset=DEFAULT_TRANSITION_PRESET,
-                   min_mappability=0.0):
+                   min_mappability=0.0, hmm_settings=None, report_paths=None):
     """
     Segment one sample with the HMM, chromosome by chromosome, and write:
       segment_path   merged segments
@@ -244,11 +301,21 @@ def write_segments(sample, chr_dict, obs_dict, genome_version, segment_path, ext
     :type transition_preset: str
     :param min_mappability: Minimum accepted mappability percentage. Defaults to ``0.0``.
     :type min_mappability: float
+    :param hmm_settings: Persistence and outlier weight (hmm_decoding_settings). Defaults to
+        ``None``: both off.
+    :type hmm_settings: dict or None
+    :param report_paths: Paths of the segments and targets reports (keys "segments" and
+        "targets"; modules.segment_report). Defaults to ``None``: no reports.
+    :type report_paths: dict or None
 
     :returns: None.
     :rtype: None
     """
-    transitions, start_prob = preset_transitions(transition_preset)
+    if hmm_settings is None:
+        hmm_settings = hmm_decoding_settings({})
+    transitions, start_prob = preset_transitions(transition_preset, hmm_settings["persistence"])
+    outlier_weight = hmm_settings["outlier_weight"]
+    report_targets = []
 
     with (
         open(segment_path, "w", encoding="utf-8") as segment_handle,
@@ -264,10 +331,12 @@ def write_segments(sample, chr_dict, obs_dict, genome_version, segment_path, ext
             hmm_observations = {chromosome: chromosome_observations}
             if segmentation == "multiscale":
                 model = MultiscaleHMM(hmm_observations, sample.name, chromosome,
-                                      transitions=transitions, start_prob=start_prob)
+                                      transitions=transitions, start_prob=start_prob,
+                                      outlier_weight=outlier_weight)
             else:
                 model = CustomHMM(hmm_observations, sample.name, chromosome,
-                                  transitions=transitions, start_prob=start_prob)
+                                  transitions=transitions, start_prob=start_prob,
+                                  outlier_weight=outlier_weight)
 
             dispersions = model.fit_dispersion()
             states, transition_scores = model.decode()
@@ -293,6 +362,13 @@ def write_segments(sample, chr_dict, obs_dict, genome_version, segment_path, ext
                     f"{item['region']}\t{vector_field(log_likelihoods[jdx])}\t"
                     f"{state}\t{state_posterior:.6f}\n"
                 )
+
+            for jdx, item in enumerate(chromosome_targets):
+                region_fields = item["region"].split("\t")
+                expected_cn = chromosome_observations[jdx][sample.name]["expected_cn"]
+                target = report_target(region_fields, int(states[jdx]), posteriors[jdx],
+                                       expected_cn, genome_version)
+                report_targets.append(target)
 
             unmerged_list = []
             for idx, item in enumerate(chromosome_targets):
@@ -338,6 +414,13 @@ def write_segments(sample, chr_dict, obs_dict, genome_version, segment_path, ext
                 f"states={{{state_summary}}} dispersions={dispersions_text}"
             )
             logging.info(msg)
+
+    if report_paths is not None:
+        with (
+            open(report_paths["segments"], "w", encoding="utf-8") as segments_handle,
+            open(report_paths["targets"], "w", encoding="utf-8") as targets_handle,
+        ):
+            write_segment_reports(report_targets, segments_handle, targets_handle)
 
 
 def merge_segments(unmerged_list):

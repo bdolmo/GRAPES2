@@ -33,6 +33,7 @@ PARAMETER_KEYS = (
     "upper_del_cutoff",
     "lower_dup_cutoff",
     "panel_target_filter",
+    "exon_length_correction",
     "offtarget",
     "offtarget_bin_size",
     "single_exon_cnv",
@@ -40,6 +41,8 @@ PARAMETER_KEYS = (
     "experimental_pca",
     "segmentation",
     "hmm_transitions",
+    "hmm_cnv_persistence",
+    "hmm_outlier_weight",
     "min_hmm_mappability",
 )
 

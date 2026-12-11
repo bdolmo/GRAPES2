@@ -52,13 +52,48 @@ CALL_COMMAND = "call"
 REFERENCE_COMMAND = "reference"
 
 
+def single_exon_calling_enabled(args, analysis_dict):
+    """
+    Whether single-exon CNVs are called at all.
+
+    Off with --skip_single_exon_cnv and on with --single_exon_cnv. By default
+    they are called on panels up to --single_exon_cnv_target_limit targets
+    and not on larger panels (exomes): there, single-exon calls are mostly
+    false positives. A limit of 0 keeps them on every panel.
+
+    :param args: Parsed command-line settings for this operation.
+    :type args: argparse.Namespace
+    :param analysis_dict: Run configuration, stage paths and cached analysis metadata.
+    :type analysis_dict: dict
+
+    :returns: True when single-exon CNVs are called.
+    :rtype: bool
+    """
+    if args.single_exon_cnv is False:
+        return False
+    if args.single_exon_cnv is True:
+        return True
+
+    limit = args.single_exon_cnv_target_limit
+    if limit == 0:
+        return True
+
+    target_count = analysis_dict.get("target_count", 0)
+    if target_count > limit:
+        msg = (
+            f" INFO: Single-exon CNVs are not called on exomes ({target_count} targets > "
+            f"{limit}); use --single_exon_cnv to call them"
+        )
+        logging.info(msg)
+        return False
+    return True
+
+
 def resolve_single_exon_cnv_setting(args, analysis_dict):
     """
-    Whether per-base coverage is produced for single-exon confirmation.
-    Single-exon calling itself (the target-level test) is on unless
-    --skip_single_exon_cnv; the per-base step is added for panels up to
-    --single_exon_cnv_target_limit targets (0 disables it), or always with
-    --single_exon_cnv.
+    Whether per-base coverage is produced for single-exon confirmation, when
+    single-exon CNVs are called: always with --single_exon_cnv, otherwise for
+    panels up to --single_exon_cnv_target_limit targets (0 disables it).
 
     :param args: Parsed command-line settings for this operation.
     :type args: argparse.Namespace
@@ -67,10 +102,6 @@ def resolve_single_exon_cnv_setting(args, analysis_dict):
     :type analysis_dict: dict
 
     :returns: Whether per-base coverage is produced for single-exon confirmation.
-        Single-exon calling itself (the target-level test) is on unless
-        --skip_single_exon_cnv; the per-base step is added for panels up to
-        --single_exon_cnv_target_limit targets (0 disables it), or always with
-        --single_exon_cnv.
     :rtype: bool
     """
     if args.single_exon_cnv is not None:
@@ -87,10 +118,11 @@ def resolve_single_exon_cnv_setting(args, analysis_dict):
     else:
         msg = (
             f" INFO: Single-exon CNVs: target-level test only, no per-base coverage "
-            f"({target_count} targets > {args.single_exon_cnv_target_limit})"
+            f"(--single_exon_cnv_target_limit {args.single_exon_cnv_target_limit})"
         )
     logging.info(msg)
     return per_base
+
 
 def apply_single_exon_settings(args, analysis_dict):
     """
@@ -104,12 +136,10 @@ def apply_single_exon_settings(args, analysis_dict):
         updated in place by pipeline stages.
     :type analysis_dict: dict
 
-    :returns: (single_exon_calling, per_base) stored in analysis_dict. The flag is read
-        first: analysis_dict is vars(args), so writing "single_exon_cnv" also overwrites
-        args.single_exon_cnv.
+    :returns: (single_exon_calling, per_base) stored in analysis_dict.
     :rtype: tuple[bool, bool]
     """
-    calling = args.single_exon_cnv is not False
+    calling = single_exon_calling_enabled(args, analysis_dict)
     if calling:
         per_base = resolve_single_exon_cnv_setting(args, analysis_dict)
     else:
@@ -628,8 +658,8 @@ def parse_arguments():
         "--single_exon_cnv",
         action="store_true",
         default=None,
-        help="Always add per-base confirmation to single-exon calls (per-base "
-        "coverage is otherwise produced only up to --single_exon_cnv_target_limit targets)",
+        help="Always call single-exon CNVs, with per-base confirmation (by default "
+        "they are called only on panels up to --single_exon_cnv_target_limit targets)",
         dest="single_exon_cnv",
     )
     single_exon_cnv_group.add_argument(
@@ -643,8 +673,9 @@ def parse_arguments():
         "--single_exon_cnv_target_limit",
         type=int,
         default=10000,
-        help="Maximum number of targets for default per-base single-exon "
-        "confirmation (default: 10000; 0 disables it)",
+        help="Panels up to this many targets get single-exon CNV calls with per-base "
+        "confirmation; larger panels (exomes) get no single-exon calls (default: 10000; "
+        "0: target-level single-exon calls on every panel, without per-base confirmation)",
         dest="single_exon_cnv_target_limit",
     )
     parser.add_argument(
@@ -681,6 +712,28 @@ def parse_arguments():
             "the neutral state stays with 0.908) or conservative (it stays with 0.99)"
         ),
         dest="hmm_transitions",
+    )
+    parser.add_argument(
+        "--hmm_cnv_persistence",
+        type=float,
+        default=None,
+        help=(
+            "EXPERIMENTAL: probability that a gain or loss HMM state stays at the "
+            "next target, between 0 and 1 (default: 0.5, from the transition matrix). "
+            "Higher values keep long CNVs in one piece"
+        ),
+        dest="hmm_cnv_persistence",
+    )
+    parser.add_argument(
+        "--hmm_outlier_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "EXPERIMENTAL: weight of an outlier component in the HMM emissions, "
+            "e.g. 0.01, so a single discordant target cannot split a CNV "
+            "(default: 0, off)"
+        ),
+        dest="hmm_outlier_weight",
     )
     parser.add_argument(
         "--min_hmm_mappability",
@@ -771,6 +824,13 @@ def parse_arguments():
     parser.add_argument(
         "--pca_min_targets", type=int, default=50,
         help="Minimum qualified autosomal targets; auto mode also requires this many original regions (default: 50)",
+    )
+    parser.add_argument(
+        "--no_exon_length_correction",
+        action="store_false",
+        dest="exon_length_correction",
+        help="Do not correct target depth for exon length and distance to the exon "
+        "edge (insert size differences between the sample and its references)",
     )
     parser.add_argument(
         "--keep_panel_filtered_targets",
@@ -892,6 +952,15 @@ def parse_arguments():
         parser.error("--min_cnv_quality must be between 0 and 1")
     if not 0.0 < args.sv_min_cnv_overlap <= 1.0:
         parser.error("--sv_min_cnv_overlap must be greater than 0 and at most 1")
+    if args.hmm_cnv_persistence is not None:
+        if args.hmm_cnv_persistence <= 0.0:
+            parser.error("--hmm_cnv_persistence must be greater than 0 and smaller than 1")
+        if args.hmm_cnv_persistence >= 1.0:
+            parser.error("--hmm_cnv_persistence must be greater than 0 and smaller than 1")
+    if args.hmm_outlier_weight < 0.0:
+        parser.error("--hmm_outlier_weight must be at least 0 and smaller than 1")
+    if args.hmm_outlier_weight >= 1.0:
+        parser.error("--hmm_outlier_weight must be at least 0 and smaller than 1")
     if args.sample_groups and not os.path.isfile(args.sample_groups):
         parser.error(f"--sample_groups file not found: {args.sample_groups}")
     if args.snv_vcf:
